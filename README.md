@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="./src/assets/images/cloakline_logo_icon_1797188811999.jpg" alt="Cloakline Logo" width="72" />
+</p>
+
 # Cloakline
 
 **Scrub secrets & PII locally before pasting logs, `.env` files, JSON payloads, or CSVs into AI tools—and deterministically restore real values when the reply comes back.**
@@ -77,8 +81,8 @@ Generate audit-ready **Markdown** or **JSON** certificates mapped to **GDPR Art.
 Run the interactive privacy workbench locally in under 10 seconds:
 
 ```bash
-git clone https://github.com/<your-username>/cloakline.git
-cd cloakline
+git clone https://github.com/badrlasly/Cloakline.git
+cd Cloakline
 npm install
 npm run dev
 ```

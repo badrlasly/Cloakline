@@ -223,9 +223,15 @@ export default function App() {
               e.preventDefault();
               setActiveNav('workbench');
             }}
-            className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            Cloakline
+            <img
+              src="/src/assets/images/cloakline_logo_icon_1797188811999.jpg"
+              alt="Cloakline logo"
+              referrerPolicy="no-referrer"
+              className="w-7 h-7 rounded-md object-contain bg-white border border-slate-200/80 shrink-0"
+            />
+            <span>Cloakline</span>
           </a>
         </div>
 
@@ -273,7 +279,15 @@ export default function App() {
           />
           <aside className="relative z-50 w-64 max-w-[82vw] bg-white h-full border-r border-slate-200 flex flex-col">
             <div className="h-14 px-5 flex items-center justify-between border-b border-slate-200">
-              <span className="text-base font-bold tracking-tight text-slate-900">Cloakline</span>
+              <span className="inline-flex items-center gap-2.5 text-base font-bold tracking-tight text-slate-900">
+                <img
+                  src="/src/assets/images/cloakline_logo_icon_1797188811999.jpg"
+                  alt="Cloakline logo"
+                  referrerPolicy="no-referrer"
+                  className="w-6 h-6 rounded-md object-contain bg-white border border-slate-200/80 shrink-0"
+                />
+                <span>Cloakline</span>
+              </span>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
