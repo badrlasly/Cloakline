@@ -1,5 +1,5 @@
 # Copy this file to .github/workflows/ci.yml directly on GitHub (or via local git push)
-# to enable automated CI testing and build checks on pull requests.
+# to enable automated CI testing, secret-hygiene checks, and build verification on pull requests.
 name: Cloakline CI
 
 on:
@@ -24,7 +24,18 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run Cloakline core unit tests
+      - name: Guard against committed vault files or literal credentials
+        run: |
+          if git ls-files | grep -E '\.(cloakvault|pem|key)$|cloakline-vault|token-map'; then
+            echo "ERROR: Sensitive vault or key file is tracked in Git."
+            exit 1
+          fi
+          if git grep -nIE '(ghp_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|xoxb-[0-9]{8,}|sk-ant-api[0-9]{2}-[A-Za-z0-9]{15,}|sk-proj-[A-Za-z0-9]{20,})' -- ':!docs/ci-workflow.yml'; then
+            echo "ERROR: Potential hardcoded credential detected in tracked files."
+            exit 1
+          fi
+
+      - name: Run Cloakline security and core unit tests
         run: npm test
 
       - name: Type check

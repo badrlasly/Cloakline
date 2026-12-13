@@ -8,7 +8,11 @@ coverage/
 !.env.example
 .playwright-cli/
 *.cloakvault
+*.cloakvault.tmp
+*.vault.json
 *cloakline-vault*.json
 *cloakline-local-vault*.json
-
-
+*token-map*.json
+*.pem
+*.key
+public/assets/aistudio/

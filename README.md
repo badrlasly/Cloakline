@@ -4,7 +4,7 @@
 
 # Cloakline
 
-**Scrub secrets & PII locally before pasting logs, `.env` files, JSON payloads, or CSVs into AI tools—and deterministically restore real values locally with AES-256-GCM encrypted mapping vaults.**
+**Scrub secrets & PII locally before pasting logs, `.env` files, JSON payloads, or CSVs into AI tools—and deterministically restore real values locally using AES-256-GCM encrypted mapping vaults.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Zero Core Dependencies](https://img.shields.io/badge/Core%20Dependencies-0-16a34a.svg)](./src/core/cloakline.ts)
@@ -41,13 +41,16 @@ Standard redaction (`[REDACTED]`) destroys context so you can't tell if two emai
 
 ---
 
-## Security Architecture (v0.2.0)
+## Security Architecture (v0.3.0)
 
-- **Mapping Vaults Encrypted at Rest (AES-256-GCM):** A placeholder token plus a plaintext mapping file is a re-identification key. Cloakline keeps vaults in memory only during a session and disables plaintext vault exports. Saving a vault to disk (`--vault-out` or Workbench export) always encrypts it with **AES-256-GCM + PBKDF2-SHA256 (310,000 iterations)** into a `.cloakvault` file (`0600` permissions on CLI) excluded from Git by default via `.gitignore`.
-- **Collision-Free Tokenization:** Pre-existing `<TOKEN_N>` literals in untrusted input are scanned and skipped so token substitution attacks cannot coerce `restoreText()` into injecting secrets into attacker-controlled text.
-- **Ephemeral Salted SHA-256 Evidence Records:** Audit records document active rules applied and per-report randomly salted SHA-256 fingerprints (the 256-bit random salt is discarded immediately after generation to prevent brute-force reversal or cross-report correlation). Records include an explicit scope notice: sanitization evidence documents data handling, not formal regulatory certification or authorization to share.
-- **Strict Zero-Network Browser Execution:** No external font CDNs, analytics, or remote API calls. Every page load makes zero outbound network requests.
-- **CSV Formula Injection Protection (CWE-1236):** `scrubCsv` automatically neutralizes spreadsheet formulas (`=`, `+`, `-`, `@`) on export while preserving valid negative numbers (`-42.50`).
+- **Mapping Vaults Encrypted at Rest (AES-256-GCM + AAD):** A placeholder token plus a plaintext mapping file is a re-identification key. Cloakline keeps vaults in memory only during a session and refuses plaintext vault exports. Persisted `.cloakvault` files require a **>= 12-character passphrase** (4+ distinct characters), use **PBKDF2-HMAC-SHA256 (600,000 iterations)** + **AES-256-GCM** with Additional Authenticated Data (AAD) binding envelope metadata (`schema`, `iterations`, `sessionId`), enforce KDF parameter bounds (`100k–2M`) on decryption to prevent downgrade/DoS attacks, write atomically with `0600` POSIX permissions on CLI (including tightening existing files and rejecting symlinks), and are excluded from Git via `.gitignore`.
+- **Safe-by-Default External / AI SDK API:** `redactForExternal()` and `toSafeOutput()` strictly separate externally shareable redacted payloads from local-only `LocalSessionVault` objects so integrations cannot accidentally serialize `originalText` or raw secrets to external LLM providers.
+- **Collision-Free & Session-Bound Restoration:** Pre-existing `<TOKEN_N>` literals in untrusted input are scanned and skipped to prevent token substitution attacks. Single-pass restoration prevents nested placeholder re-expansion, and `restoreText(..., { expectedSessionId })` / CLI `--expected-session` guards against accidental cross-session restoration.
+- **ReDoS & Resource Guards:** Custom regex rules undergo static structural ReDoS rejection (blocking nested quantifiers, quantified alternations, backreferences, excessive repetition/nesting, and > 256-char patterns) plus adversarial canary timing probes, backed by input size caps (`2M` chars default) and per-rule execution budgets.
+- **Full 256-Bit Salted SHA-256 Evidence Records:** Audit records (`cloakline.audit.v2`) emit full 64-hex-character SHA-256 fingerprints salted with a per-report 256-bit random salt discarded immediately after generation, list active `rulesApplied`, and include an explicit scope disclaimer clarifying they document sanitization handling—not formal regulatory certification or authorization to share.
+- **Strict Zero-Network Browser Execution & CSV Formula Protection:** Zero external font CDNs, analytics, or remote API calls in the web workbench. `scrubCsv` neutralizes spreadsheet formulas (`=`, `+`, `-`, `@`, tab/newline/whitespace-prefixed formulas) while preserving plain numeric negatives (`-42.50`), UTF-8 BOMs, multiline quoted cells, and malformed extra columns.
+
+> **Honest Limitations:** No redaction utility can guarantee 100% detection of arbitrary unstructured secrets or replace endpoint security. Read [SECURITY.md](./SECURITY.md) for the complete threat model, KDF rationale, JS regex timeout limitations, and vault backup guidance.
 
 ---
 
@@ -57,29 +60,29 @@ Standard redaction (`[REDACTED]`) destroys context so you can't tell if two emai
 | :--- | :--- | :--- | :--- |
 | **Runtime Footprint** | Zero-dependency TypeScript (Browser / Node / Edge) | Python + spaCy NLP models + Docker | Go binary focused on Git history |
 | **Reversible Round-Trip Restore** | Yes — collision-free `<TOKEN_N>` + AES-256-GCM `.cloakvault` | Irreversible by default | Detection only |
-| **Live Logs, AI Prompts & CSVs** | Yes — Workbench, CLI pipe (`scrub` / `restore`), CSV scrubber | Requires custom API wrapper | Primarily Git commits & repos |
+| **Safe AI Integration Boundary** | Yes — `redactForExternal()` separates safe payload & local vault | Manual wrapper | Primarily Git commits & repos |
 | **Math Checksums (Low False Positives)** | Luhn Cards + ISO 13616 Mod-97 IBAN + Shannon Entropy | Regex + NER models | Entropy + provider regex |
-| **Zero-Leak Audit Evidence** | Salted SHA-256 Markdown & JSON sanitization records | No | SARIF / JSON findings |
+| **Zero-Leak Processing Evidence** | Full 256-bit salted SHA-256 Markdown & JSON records | No | SARIF / JSON findings |
 
 ---
 
 ## Feature Tour
 
 ### 1. Reversible Redaction, Encrypted Vaults & Local Restore
-Paste any raw stack trace, `.env`, JSON, or support ticket—or import a local file. Switch seamlessly between **Reversible Tokens** (`<EMAIL_1>`), **Partial Mask** (`e***a@northwind.eu`), and **Full Block** (`[REDACTED_EMAIL]`). Export your session vault encrypted with AES-256-GCM (`.cloakvault`) or unlock an existing `.cloakvault` in **2. Restore Output** to re-hydrate AI replies locally.
+Paste any raw stack trace, `.env`, JSON, or support ticket—or import a local file. Switch seamlessly between **Reversible Tokens** (`<EMAIL_1>`), **Partial Mask** (`e***a@northwind.eu`), and **Full Block** (`[REDACTED_EMAIL]`). Export your session vault encrypted with AES-256-GCM (`.cloakvault`) or unlock an existing `.cloakvault` in **2. Restore Output** with explicit session context visibility.
 
-### 2. Structured CSV File Scrubber (with CWE-1236 Protection)
+### 2. Structured CSV File Scrubber (with Formula Injection Protection)
 Upload any customer, CRM, or billing CSV export. Cloakline profiles every column for risk, scrubs sensitive cells while preserving cross-row token consistency (so analytics joins keep working), neutralizes spreadsheet formula injection (`=HYPERLINK(...)`), and exports a clean `.scrubbed.csv`.
 
 ![Cloakline CSV File Scrubber](./docs/screenshots/csv-scrubber.png)
 
 ### 3. Custom Rules & Detection Policy Studio (Import / Export Parity)
-Toggle built-in detectors, calibrate the **Shannon entropy threshold** for generic `.env` & camelCase JSON secrets, configure exact-match allowlists, and create organization-specific regex rules (e.g., `INV-[0-9]{6}`). Import or export `cloakline.config.json` directly for 1:1 parity with the CLI.
+Toggle built-in detectors, calibrate the **Shannon entropy threshold** for generic `.env` & camelCase JSON secrets, configure exact-match allowlists, and create organization-specific regex rules (e.g., `INV-[0-9]{6}`) with live ReDoS validation. Import or export `cloakline.config.json` directly for 1:1 parity with the CLI.
 
 ![Cloakline Rules & Policy Studio](./docs/screenshots/policy-studio.png)
 
 ### 4. Zero-Leak Sanitization Evidence Records
-Generate **Markdown** or **JSON** (`cloakline.audit.v2`) sanitization records mapped for reference to **GDPR Art. 32**, **SOC 2 CC6.1**, **PCI-DSS Req. 3.4**, and **HIPAA Safe Harbor**. Records list every active rule applied plus ephemeral salted SHA-256 fingerprints—guaranteed to contain zero raw secrets or vault mappings.
+Generate **Markdown** or **JSON** (`cloakline.audit.v2`) sanitization evidence records mapped for reference to **GDPR Art. 32**, **SOC 2 CC6.1**, **PCI-DSS Req. 3.4**, and **HIPAA Safe Harbor**. Records include active rules applied and full 256-bit ephemeral salted SHA-256 fingerprints—guaranteed to exclude raw secrets and vault mappings.
 
 ![Cloakline Compliance Audit](./docs/screenshots/compliance-audit.png)
 
@@ -96,24 +99,25 @@ cd Cloakline
 npm install
 npm run dev
 ```
-Open `http://localhost:3000`. All processing stays strictly in browser memory with zero network calls.
+Open `http://localhost:3000`. All processing stays strictly in browser memory with zero outbound network requests.
 
-### Option B — Local CLI (Scrub, Encrypted Vault & Restore)
-Pipe logs, `.env` files, or CSV spreadsheets directly through the CLI:
+### Option B — Local CLI (Scrub, Atomic Encrypted Vault & Session-Bound Restore)
+Pipe logs, `.env` files, or CSV spreadsheets directly through the CLI. Prefer `CLOAKLINE_PASSPHRASE` or `--passphrase-file` (0600) rather than `--passphrase` on the command line:
 
 ```bash
-# 1. Scrub logs and save an AES-256-GCM encrypted vault (mode 0600, excluded from Git)
-cat prod.log | CLOAKLINE_PASSPHRASE="your-strong-passphrase" \
-  npm run cli -- scrub --config=cloakline.config.json --vault-out=session.cloakvault > prod.safe.log
+# 1. Scrub logs, atomically save an AES-256-GCM vault (mode 0600), and emit a zero-leak audit record
+cat prod.log | CLOAKLINE_PASSPHRASE="your-12plus-char-passphrase!" \
+  npm run cli -- scrub --config=cloakline.config.json \
+  --vault-out=session.cloakvault --audit-out=audit.json > prod.safe.log
 
-# 2. Restore tokens from an AI reply locally using the encrypted vault
-cat ai-reply.txt | CLOAKLINE_PASSPHRASE="your-strong-passphrase" \
+# 2. Restore tokens from an AI reply locally (optionally enforcing --expected-session)
+cat ai-reply.txt | CLOAKLINE_PASSPHRASE="your-12plus-char-passphrase!" \
   npm run cli -- restore --vault-in=session.cloakvault > ai-reply.restored.txt
 
 # 3. Partial masking mode (no vault needed)
 cat server.log | npm run cli -- scrub --mode=mask
 
-# 4. Scrub a CSV spreadsheet with cross-row tokens & CWE-1236 formula protection
+# 4. Scrub a CSV spreadsheet with cross-row tokens & formula injection protection
 cat customers.csv | npm run cli -- scrub-csv > customers.scrubbed.csv
 ```
 
@@ -122,34 +126,41 @@ Import the pure TypeScript engine (`src/core/cloakline.ts` + `src/core/crypto.ts
 
 ```ts
 import {
-  redactText,
+  redactForExternal,
   restoreText,
   scrubCsv,
   encryptVault,
-  decryptVault,
+  decryptVaultWithMetadata,
   buildSaltedAuditReport,
 } from './src/index';
 
-// 1. Scrub sensitive text locally before sending to an external API or LLM
-const scrubbed = redactText(rawStackTrace, {
+// 1. Safe-by-default AI redaction: safePayload contains ZERO raw secrets or originalText
+const { safePayload, localVault } = redactForExternal(rawStackTrace, {
   mode: 'token', // 'token' | 'mask' | 'block'
   entropyThreshold: 3.6,
 });
 
-// 2. Encrypt the vault at rest with AES-256-GCM if storing between sessions
-const encryptedVault = await encryptVault(scrubbed.vault, 'your-strong-passphrase');
+// Send safePayload.redactedText (or safePayload) to your external AI / API...
 
-// 3. Decrypt locally and deterministically restore original values in the response
-const vault = await decryptVault(encryptedVault, 'your-strong-passphrase');
-const restored = restoreText(externalReplyWithTokens, vault);
-
-// 4. Generate a zero-leak salted SHA-256 sanitization evidence record
-const audit = await buildSaltedAuditReport(scrubbed, {
-  sourceLabel: 'Incident #4821',
-  timestampIso: new Date().toISOString(),
+// 2. Persist the local vault encrypted at rest with AES-256-GCM (PBKDF2-SHA256 600k iterations)
+const encryptedVault = await encryptVault(localVault.entries, 'your-12plus-char-passphrase!', {
+  sessionId: localVault.sessionId,
 });
 
-// 5. Scrub CSV data preserving cross-row tokens and neutralizing formulas
+// 3. Decrypt locally and restore with strict session verification
+const unlocked = await decryptVaultWithMetadata(encryptedVault, 'your-12plus-char-passphrase!');
+const restored = restoreText(
+  externalReplyWithTokens,
+  {
+    schema: 'cloakline.session.vault.v1',
+    sessionId: unlocked.sessionId ?? '',
+    createdAt: unlocked.createdAt,
+    entries: unlocked.entries,
+  },
+  { expectedSessionId: safePayload.sessionId },
+);
+
+// 4. Scrub CSV data preserving cross-row tokens and neutralizing spreadsheet formulas
 const cleanTable = scrubCsv(rawCsvString, { mode: 'token' });
 ```
 
@@ -157,7 +168,7 @@ const cleanTable = scrubCsv(rawCsvString, { mode: 'token' });
 
 ## Built-In Detectors (17 High-Signal Rules)
 
-| Category | Detector | Token | Verification / Guard | Frameworks |
+| Category | Detector | Token | Verification / Guard | Reference Controls |
 | :--- | :--- | :--- | :--- | :--- |
 | **Secrets** | PEM Private Key Block | `<PRIVATE_KEY_N>` | RSA (up to 8192-bit), EC, OpenSSH, PKCS8 | SOC 2, GDPR |
 | **Secrets** | Database Connection URI | `<DB_URI_N>` | Postgres, MongoDB, MySQL, Redis, AMQP | SOC 2, PCI-DSS |
@@ -173,7 +184,7 @@ const cleanTable = scrubCsv(rawCsvString, { mode: 'token' });
 | **Financial** | Payment Card Number | `<CARD_N>` | **Luhn Checksum** (rejects random IDs) | PCI-DSS, GDPR |
 | **Financial** | IBAN Bank Account | `<IBAN_N>` | **ISO 13616 Mod-97 Checksum** | PCI-DSS, GDPR |
 | **Identity** | US Social Security Number | `<SSN_N>` | Area/group/serial validity guards | HIPAA, GDPR, SOC 2 |
-| **Identity** | Email Address | `<EMAIL_N>` | RFC-aligned email matcher | GDPR, HIPAA |
+| **Identity** | Email Address | `<EMAIL_N>` | Bounded email matcher | GDPR, HIPAA |
 | **Identity** | Phone Number | `<PHONE_N>` | International `+E.164` & NA formats | GDPR, HIPAA |
 | **Network** | IPv4 Address | `<IP_N>` | Valid 0–255 octets (ignores loopback) | GDPR, SOC 2 |
 
@@ -185,26 +196,27 @@ const cleanTable = scrubCsv(rawCsvString, { mode: 'token' });
 .
 ├── src/
 │   ├── core/
-│   │   ├── cloakline.ts         # Zero-dependency redaction, restore, CSV & audit engine
-│   │   ├── crypto.ts            # Web Crypto AES-256-GCM vault encryption & salted SHA-256
-│   │   ├── cloakline.test.ts    # Automated node:test unit & security regression suite
-│   │   └── samples.ts           # Deterministic demo payloads & CSV dataset
+│   │   ├── cloakline.ts         # Zero-dependency redaction, ReDoS guard, safe AI output, CSV & audit engine
+│   │   ├── crypto.ts            # Web Crypto AES-256-GCM + AAD vault encryption & full 256-bit salted SHA-256
+│   │   ├── vaultFile.ts         # Node.js atomic 0600 encrypted vault storage & symlink protection
+│   │   ├── cloakline.test.ts    # Automated security, crypto, ReDoS, CSV, SDK & CLI test suite
+│   │   └── samples.ts           # Deterministic synthetic demo payloads & CSV dataset
 │   ├── components/
 │   │   ├── WorkbenchView.tsx    # Live Scrub, Encrypted Vault Export/Unlock & Restore UI
 │   │   ├── CsvScrubberView.tsx  # Column exposure profiler & CSV sanitizer
 │   │   ├── PolicyStudioView.tsx # Built-in toggles, entropy slider, Import/Export policy JSON
-│   │   ├── AuditReportView.tsx  # Ephemeral salted SHA-256 evidence record generator
+│   │   ├── AuditReportView.tsx  # Ephemeral 256-bit salted SHA-256 evidence record generator
 │   │   └── CodexOssKitView.tsx  # Open-source launch checklist & maintainer kit
 │   ├── cli.ts                   # Stdin/stdout CLI (`scrub`, `restore`, `scrub-csv`)
 │   ├── index.ts                 # Library barrel export
 │   └── App.tsx                  # Main workspace shell
 ├── docs/
 │   ├── screenshots/             # Real product screenshots rendered in README
-│   └── ci-workflow.yml          # Ready-to-enable GitHub Actions CI workflow
+│   └── ci-workflow.yml          # Ready-to-enable GitHub Actions CI + secret-hygiene workflow
 ├── .github/
 │   ├── ISSUE_TEMPLATE/          # Bug report & new detector rule templates
 │   └── pull_request_template.md # Security & test verification PR checklist
-├── SECURITY.md                  # Zero-network guarantee, vault threat model & disclosure
+├── SECURITY.md                  # Complete threat model, KDF rationale, limitations & disclosure
 ├── CONTRIBUTING.md              # Guide for adding new detector rules safely
 └── LICENSE                      # MIT License
 ```
@@ -214,7 +226,7 @@ const cleanTable = scrubCsv(rawCsvString, { mode: 'token' });
 ## Testing & Verification
 
 ```bash
-# Run core engine & security regression tests
+# Run core engine, cryptography, ReDoS, CSV, SDK, and CLI security tests
 npm test
 
 # TypeScript strict type-check
@@ -224,13 +236,9 @@ npm run lint
 npm run build
 ```
 
-## Security & Privacy Guarantee
-
-Cloakline's core engine (`src/core/cloakline.ts`, `src/core/crypto.ts`) has **zero runtime dependencies** and makes **zero network calls**. See [SECURITY.md](./SECURITY.md) for the vault threat model and responsible disclosure guidelines.
-
 ## Contributing
 
-Contributions for regional PII detectors (EU VAT, UK NINO, National IDs), ReDoS fuzz tests, MCP / IDE integrations, and framework adapters are welcome! Read [CONTRIBUTING.md](./CONTRIBUTING.md) to get started.
+Contributions for regional PII detectors (EU VAT, UK NINO, National IDs), fuzz testing, MCP / IDE integrations, and independent security reviews are welcome! Read [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md) to get started.
 
 ## License
 

@@ -49,17 +49,25 @@ export const CsvScrubberView: React.FC<CsvScrubberViewProps> = ({
   const [copied, setCopied] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const scrubbed = useMemo(
-    () =>
-      scrubCsv(csvInput, {
-        mode,
-        disabledRuleIds,
-        customRules,
-        entropyThreshold,
-        allowlist,
-      }),
-    [csvInput, mode, disabledRuleIds, customRules, entropyThreshold, allowlist],
-  );
+  const { scrubbed, csvError } = useMemo(() => {
+    try {
+      return {
+        scrubbed: scrubCsv(csvInput, {
+          mode,
+          disabledRuleIds,
+          customRules,
+          entropyThreshold,
+          allowlist,
+        }),
+        csvError: null as string | null,
+      };
+    } catch (err) {
+      return {
+        scrubbed: scrubCsv('', { mode }),
+        csvError: err instanceof Error ? err.message : 'CSV exceeded safety limits.',
+      };
+    }
+  }, [csvInput, mode, disabledRuleIds, customRules, entropyThreshold, allowlist]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -90,6 +98,15 @@ export const CsvScrubberView: React.FC<CsvScrubberViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {csvError && (
+        <div
+          role="alert"
+          className="px-4 py-3 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl"
+        >
+          CSV processing stopped: {csvError}
+        </div>
+      )}
+
       {/* Top Summary Strip */}
       <section
         aria-label="CSV scrubbing summary"
@@ -293,7 +310,7 @@ export const CsvScrubberView: React.FC<CsvScrubberViewProps> = ({
               <div>
                 <h2 className="text-sm font-semibold text-slate-900">Table Data Preview</h2>
                 <p className="text-xs text-slate-500">
-                  Duplicate emails or IBANs across different rows share identical tokens so analytics joins remain accurate.
+                  Duplicate emails or IBANs across rows share identical tokens for joins. Dangerous spreadsheet formula prefixes (=, +, -, @) are neutralized automatically on copy and download.
                 </p>
               </div>
               <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200/80">

@@ -21,7 +21,12 @@ import {
   VaultEntry,
   restoreText,
 } from '../core/cloakline';
-import { decryptVault, encryptVault } from '../core/crypto';
+import {
+  MIN_PASSPHRASE_LENGTH,
+  decryptVaultWithMetadata,
+  encryptVault,
+  validateVaultPassphrase,
+} from '../core/crypto';
 import { SAMPLE_PRESETS, SamplePreset } from '../core/samples';
 
 interface WorkbenchViewProps {
@@ -30,6 +35,7 @@ interface WorkbenchViewProps {
   mode: RedactionMode;
   onModeChange: (mode: RedactionMode) => void;
   result: RedactionResult;
+  inputLimitError?: string | null;
   activePresetId: string;
   onSelectPreset: (preset: SamplePreset) => void;
   restoreInput: string;
@@ -73,6 +79,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   mode,
   onModeChange,
   result,
+  inputLimitError,
   activePresetId,
   onSelectPreset,
   restoreInput,
@@ -97,6 +104,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   // Encrypted vault import state (for cross-session / CLI restore)
   const [importedVault, setImportedVault] = useState<VaultEntry[] | null>(null);
   const [importedVaultName, setImportedVaultName] = useState<string | null>(null);
+  const [importedVaultSessionId, setImportedVaultSessionId] = useState<string | null>(null);
   const [pendingVaultEnvelope, setPendingVaultEnvelope] = useState<{
     filename: string;
     envelope: unknown;
@@ -180,8 +188,9 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const handleExportEncryptedVault = async (e: React.FormEvent) => {
     e.preventDefault();
     setExportError(null);
-    if (exportPassphrase.trim().length < 8) {
-      setExportError('Use a passphrase of at least 8 characters to encrypt your vault.');
+    const check = validateVaultPassphrase(exportPassphrase);
+    if (!check.valid) {
+      setExportError(check.error ?? `Use a passphrase of at least ${MIN_PASSPHRASE_LENGTH} characters.`);
       return;
     }
     if (exportPassphrase !== exportConfirm) {
@@ -190,19 +199,21 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     }
     setExportBusy(true);
     try {
-      const encrypted = await encryptVault(result.vault, exportPassphrase);
+      const encrypted = await encryptVault(result.vault, exportPassphrase, {
+        sessionId: result.sessionId,
+      });
       downloadFile(
         'cloakline-session.cloakvault',
         `${JSON.stringify(encrypted, null, 2)}\n`,
         'application/json',
       );
-      setExportPassphrase('');
-      setExportConfirm('');
       setExportModalOpen(false);
       onCopySuccess('Encrypted AES-256-GCM vault (.cloakvault) downloaded');
     } catch (err) {
       setExportError(err instanceof Error ? err.message : 'Vault encryption failed.');
     } finally {
+      setExportPassphrase('');
+      setExportConfirm('');
       setExportBusy(false);
     }
   };
@@ -218,9 +229,12 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           throw new Error('Could not read vault file.');
         }
         const parsed = JSON.parse(reader.result) as { schema?: string };
-        if (parsed?.schema !== 'cloakline.vault.enc.v1') {
+        if (
+          parsed?.schema !== 'cloakline.vault.enc.v2' &&
+          parsed?.schema !== 'cloakline.vault.enc.v1'
+        ) {
           throw new Error(
-            'Only AES-256-GCM encrypted .cloakvault files are supported for import.',
+            'Only AES-256-GCM encrypted .cloakvault files (v1 or v2) are supported for import.',
           );
         }
         setPendingVaultEnvelope({ filename: file.name, envelope: parsed });
@@ -239,15 +253,21 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setImportError(null);
     setImportBusy(true);
     try {
-      const entries = await decryptVault(pendingVaultEnvelope.envelope, importPassphrase);
-      setImportedVault(entries);
+      const decrypted = await decryptVaultWithMetadata(
+        pendingVaultEnvelope.envelope,
+        importPassphrase,
+      );
+      setImportedVault(decrypted.entries);
       setImportedVaultName(pendingVaultEnvelope.filename);
+      setImportedVaultSessionId(decrypted.sessionId ?? null);
       setPendingVaultEnvelope(null);
-      setImportPassphrase('');
-      onCopySuccess(`Decrypted ${entries.length} vault entries from ${pendingVaultEnvelope.filename}`);
+      onCopySuccess(
+        `Decrypted ${decrypted.entries.length} vault entries from ${pendingVaultEnvelope.filename}`,
+      );
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Failed to decrypt vault.');
     } finally {
+      setImportPassphrase('');
       setImportBusy(false);
     }
   };
@@ -258,6 +278,21 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Input Size Guard Banner */}
+      {inputLimitError && (
+        <div
+          role="alert"
+          data-testid="input-limit-error-banner"
+          className="flex items-start gap-3 px-4 py-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-900"
+        >
+          <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" aria-hidden="true" />
+          <div>
+            <p className="font-semibold">Input Size Safety Limit Exceeded</p>
+            <p className="mt-0.5 text-red-800">{inputLimitError}</p>
+          </div>
+        </div>
+      )}
+
       {/* Truncation Guard Banner (Never silently leak secrets) */}
       {result.stats.truncated && result.stats.truncationWarning && (
         <div
@@ -614,7 +649,17 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 <span className="text-slate-700">
                   Restoring using decrypted vault{' '}
                   <code className="font-semibold text-slate-900">{importedVaultName}</code> (
-                  <span className="font-mono tabular-nums">{importedVault.length}</span> entries)
+                  <span className="font-mono tabular-nums">{importedVault.length}</span> entries
+                  {importedVaultSessionId ? (
+                    <>
+                      {' · session '}
+                      <code className="text-slate-800">{importedVaultSessionId.slice(0, 14)}</code>
+                      {importedVaultSessionId !== result.sessionId && (
+                        <span className="text-amber-700 font-medium"> (external session)</span>
+                      )}
+                    </>
+                  ) : null}
+                  )
                 </span>
               ) : (
                 <span className="text-slate-600">
@@ -622,7 +667,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   <span className="font-mono tabular-nums font-medium text-slate-800">
                     {result.vault.length}
                   </span>{' '}
-                  entries). Or unlock an encrypted <code>.cloakvault</code> file from an earlier session or CLI run.
+                  entries · session <code className="text-slate-700">{result.sessionId.slice(0, 14)}</code>). Or unlock an encrypted <code>.cloakvault</code> file from an earlier session or CLI run.
                 </span>
               )}
             </div>
@@ -641,6 +686,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                   onClick={() => {
                     setImportedVault(null);
                     setImportedVaultName(null);
+                    setImportedVaultSessionId(null);
                     setImportError(null);
                   }}
                   className="h-8 px-3 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
@@ -907,10 +953,10 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="text-xs font-semibold text-slate-900">
-                  Encrypt Mapping Vault at Rest (AES-256-GCM + PBKDF2-SHA256)
+                  Encrypt Mapping Vault at Rest (AES-256-GCM + PBKDF2-SHA256, 600k iterations)
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Plaintext vault exports are disabled by design. Set a passphrase (min. 8 characters) to download an encrypted <code>.cloakvault</code> file compatible with both Workbench and CLI <code>restore</code>.
+                  Plaintext vault exports are disabled by design. Set a passphrase (min. {MIN_PASSPHRASE_LENGTH} characters, 4+ distinct characters) to download an AAD-authenticated <code>.cloakvault</code> file compatible with both Workbench and CLI <code>restore</code>.
                 </p>
               </div>
               <button
@@ -939,7 +985,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     setExportPassphrase(e.target.value);
                     setExportError(null);
                   }}
-                  placeholder="Minimum 8 characters"
+                  placeholder={`Minimum ${MIN_PASSPHRASE_LENGTH} characters`}
                   className="w-full h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
                 />
               </div>

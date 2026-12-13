@@ -19,7 +19,9 @@ import {
   BUILT_IN_RULES,
   CustomRuleDefinition,
   RedactionMode,
+  RedactionResult,
   redactText,
+  validateCustomRegex,
 } from './core/cloakline';
 import { SAMPLE_PRESETS, SamplePreset } from './core/samples';
 import { WorkbenchView } from './components/WorkbenchView';
@@ -51,11 +53,26 @@ function loadPersistedPolicy(): PersistedPolicy {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_POLICY;
     const parsed = JSON.parse(raw) as Partial<PersistedPolicy>;
+    const safeCustomRules = Array.isArray(parsed.customRules)
+      ? parsed.customRules.filter(
+          (r): r is CustomRuleDefinition =>
+            Boolean(r) &&
+            typeof r === 'object' &&
+            typeof r.id === 'string' &&
+            typeof r.name === 'string' &&
+            typeof r.tokenPrefix === 'string' &&
+            typeof r.patternSource === 'string' &&
+            validateCustomRegex(r.patternSource).valid,
+        )
+      : [];
+    const rawEntropy = typeof parsed.entropyThreshold === 'number' ? parsed.entropyThreshold : 3.6;
+    const clampedEntropy = Math.min(4.8, Math.max(3.0, rawEntropy));
     return {
-      disabledRuleIds: Array.isArray(parsed.disabledRuleIds) ? parsed.disabledRuleIds : [],
-      customRules: Array.isArray(parsed.customRules) ? parsed.customRules : [],
-      entropyThreshold:
-        typeof parsed.entropyThreshold === 'number' ? parsed.entropyThreshold : 3.6,
+      disabledRuleIds: Array.isArray(parsed.disabledRuleIds)
+        ? parsed.disabledRuleIds.filter((id): id is string => typeof id === 'string')
+        : [],
+      customRules: safeCustomRules,
+      entropyThreshold: clampedEntropy,
       allowlistText: typeof parsed.allowlistText === 'string' ? parsed.allowlistText : '',
     };
   } catch {
@@ -143,17 +160,29 @@ export default function App() {
     ];
   }, [policy.disabledRuleIds, policy.customRules]);
 
-  const redactionResult = useMemo(
-    () =>
-      redactText(rawInput, {
-        mode,
-        disabledRuleIds: policy.disabledRuleIds,
-        customRules: policy.customRules,
-        entropyThreshold: policy.entropyThreshold,
-        allowlist,
-      }),
-    [rawInput, mode, policy.disabledRuleIds, policy.customRules, policy.entropyThreshold, allowlist],
-  );
+  const { redactionResult, inputLimitError } = useMemo((): {
+    redactionResult: RedactionResult;
+    inputLimitError: string | null;
+  } => {
+    try {
+      return {
+        redactionResult: redactText(rawInput, {
+          mode,
+          disabledRuleIds: policy.disabledRuleIds,
+          customRules: policy.customRules,
+          entropyThreshold: policy.entropyThreshold,
+          allowlist,
+        }),
+        inputLimitError: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Input exceeded processing safety limits.';
+      return {
+        redactionResult: redactText('', { mode }),
+        inputLimitError: msg,
+      };
+    }
+  }, [rawInput, mode, policy.disabledRuleIds, policy.customRules, policy.entropyThreshold, allowlist]);
 
   const triggerToast = (message: string) => {
     setToastMessage(message);
@@ -415,6 +444,7 @@ export default function App() {
               mode={mode}
               onModeChange={setMode}
               result={redactionResult}
+              inputLimitError={inputLimitError}
               activePresetId={activePresetId}
               onSelectPreset={handleSelectPreset}
               restoreInput={restoreInput}

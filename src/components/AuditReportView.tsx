@@ -182,7 +182,7 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
         <Info className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" aria-hidden="true" />
         <p className="leading-relaxed">
           <span className="font-semibold text-slate-900">Evidence Scope Notice:</span>{' '}
-          This scrubbing record documents detection rules applied and non-reversible sanitization evidence for data handling. It does not constitute formal regulatory certification or prove that sharing the original input was authorized.
+          This sanitization record documents detection rules applied and non-reversible processing evidence for data handling. Generating this record does not certify GDPR, SOC 2, PCI-DSS, or HIPAA compliance, nor does it prove that sharing the original input was authorized.
         </p>
       </div>
 
@@ -190,10 +190,10 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200">
           <h3 className="text-sm font-semibold text-slate-900">
-            Compliance Control Mapping (Reference Only)
+            Control Mapping (Reference Only — Not a Compliance Certification)
           </h3>
           <p className="text-xs text-slate-500">
-            Live mapping of active Workbench detections against common privacy & security framework controls.
+            Reference counts mapping active Workbench detections to common privacy and security controls.
           </p>
         </div>
 
@@ -248,7 +248,7 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
               Exportable Record Preview ({format === 'markdown' ? 'Markdown' : 'JSON'})
             </h3>
             <span className="text-xs text-emerald-700 font-medium whitespace-nowrap">
-              Zero raw secrets · Ephemeral salt
+              Zero raw secrets · Full 256-bit salted SHA-256
             </span>
           </div>
           <pre
@@ -262,10 +262,10 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
         <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
           <div className="px-5 py-3.5 border-b border-slate-200">
             <h3 className="text-sm font-semibold text-slate-900">
-              Ephemeral Salted SHA-256 Fingerprints
+              Full 256-Bit Salted SHA-256 Fingerprints
             </h3>
             <p className="text-xs text-slate-500">
-              Computed with a 256-bit random salt discarded immediately after generation to prevent brute-force reversal or cross-report correlation.
+              64-hex-character SHA-256 digests computed with a 256-bit random salt discarded immediately after generation to prevent brute-force reversal or cross-report correlation.
             </p>
           </div>
           {!report || report.entities.length === 0 ? (
