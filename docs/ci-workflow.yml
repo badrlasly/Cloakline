@@ -30,7 +30,7 @@ jobs:
             echo "ERROR: Sensitive vault or key file is tracked in Git."
             exit 1
           fi
-          if git grep -nIE '(ghp_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|xoxb-[0-9]{8,}|sk-ant-api[0-9]{2}-[A-Za-z0-9]{15,}|sk-proj-[A-Za-z0-9]{20,})' -- ':!docs/ci-workflow.yml'; then
+          if git grep -nIE '(whsec_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|xoxb-[0-9]{8,}|sk-ant-api[0-9]{2}-[A-Za-z0-9]{15,}|sk-proj-[A-Za-z0-9]{20,})' -- ':!docs/ci-workflow.yml'; then
             echo "ERROR: Potential hardcoded credential detected in tracked files."
             exit 1
           fi

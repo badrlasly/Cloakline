@@ -47,7 +47,7 @@ test('1. checksum and entropy validators distinguish valid financial/network tok
   assert.equal(ibanCheck('FR76 3000 6000 0112 3456 7890 189'), true);
   assert.equal(ibanCheck('DE89 3704 0044 0532 0130 01'), false);
 
-  assert.ok(shannonEntropy('whsec_89aF7kL2mN4pQ6rS1tU3vW5xY7zB') > 4.2);
+  assert.ok(shannonEntropy('demo_entropy_89aF7kL2mN4pQ6rS1tU3vW5xY7zB') > 4.2);
   assert.equal(shannonEntropy('aaaaaaaaaaaaaaaaaaaaaaaa'), 0);
 
   assert.equal(isValidNonLoopbackIpv4('10.42.8.19'), true);
