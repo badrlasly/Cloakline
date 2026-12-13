@@ -1,22 +1,27 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRightLeft,
   Check,
   Copy,
-  Download,
   Eye,
   EyeOff,
   FileUp,
+  KeyRound,
+  Lock,
   RotateCcw,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   RedactionMode,
   RedactionResult,
   Severity,
+  VaultEntry,
   restoreText,
 } from '../core/cloakline';
+import { decryptVault, encryptVault } from '../core/crypto';
 import { SAMPLE_PRESETS, SamplePreset } from '../core/samples';
 
 interface WorkbenchViewProps {
@@ -82,9 +87,30 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // Encrypted vault export state (AES-256-GCM at rest)
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportPassphrase, setExportPassphrase] = useState('');
+  const [exportConfirm, setExportConfirm] = useState('');
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+
+  // Encrypted vault import state (for cross-session / CLI restore)
+  const [importedVault, setImportedVault] = useState<VaultEntry[] | null>(null);
+  const [importedVaultName, setImportedVaultName] = useState<string | null>(null);
+  const [pendingVaultEnvelope, setPendingVaultEnvelope] = useState<{
+    filename: string;
+    envelope: unknown;
+  } | null>(null);
+  const [importPassphrase, setImportPassphrase] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const vaultImportRef = useRef<HTMLInputElement>(null);
+
+  const activeRestoreVault = importedVault ?? result.vault;
+
   const restoreResult = useMemo(
-    () => restoreText(restoreInput, result.vault),
-    [restoreInput, result.vault],
+    () => restoreText(restoreInput, activeRestoreVault),
+    [restoreInput, activeRestoreVault],
   );
 
   const filteredVault = useMemo(() => {
@@ -151,12 +177,102 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     onRestoreInputChange(preset.sampleAiReply);
   };
 
+  const handleExportEncryptedVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setExportError(null);
+    if (exportPassphrase.trim().length < 8) {
+      setExportError('Use a passphrase of at least 8 characters to encrypt your vault.');
+      return;
+    }
+    if (exportPassphrase !== exportConfirm) {
+      setExportError('Passphrases do not match.');
+      return;
+    }
+    setExportBusy(true);
+    try {
+      const encrypted = await encryptVault(result.vault, exportPassphrase);
+      downloadFile(
+        'cloakline-session.cloakvault',
+        `${JSON.stringify(encrypted, null, 2)}\n`,
+        'application/json',
+      );
+      setExportPassphrase('');
+      setExportConfirm('');
+      setExportModalOpen(false);
+      onCopySuccess('Encrypted AES-256-GCM vault (.cloakvault) downloaded');
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Vault encryption failed.');
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handleSelectVaultFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        if (typeof reader.result !== 'string') {
+          throw new Error('Could not read vault file.');
+        }
+        const parsed = JSON.parse(reader.result) as { schema?: string };
+        if (parsed?.schema !== 'cloakline.vault.enc.v1') {
+          throw new Error(
+            'Only AES-256-GCM encrypted .cloakvault files are supported for import.',
+          );
+        }
+        setPendingVaultEnvelope({ filename: file.name, envelope: parsed });
+        setImportPassphrase('');
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : 'Invalid encrypted vault file.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleUnlockImportedVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingVaultEnvelope) return;
+    setImportError(null);
+    setImportBusy(true);
+    try {
+      const entries = await decryptVault(pendingVaultEnvelope.envelope, importPassphrase);
+      setImportedVault(entries);
+      setImportedVaultName(pendingVaultEnvelope.filename);
+      setPendingVaultEnvelope(null);
+      setImportPassphrase('');
+      onCopySuccess(`Decrypted ${entries.length} vault entries from ${pendingVaultEnvelope.filename}`);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Failed to decrypt vault.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   const activeFrameworksCount = (
     Object.values(result.stats.byFramework) as number[]
   ).filter((count) => count > 0).length;
 
   return (
     <div className="space-y-6">
+      {/* Truncation Guard Banner (Never silently leak secrets) */}
+      {result.stats.truncated && result.stats.truncationWarning && (
+        <div
+          role="alert"
+          data-testid="truncation-warning-banner"
+          className="flex items-start gap-3 px-4 py-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+          <div>
+            <p className="font-semibold">Safety Match Limit Reached — Review Before Sharing</p>
+            <p className="mt-0.5 text-amber-800">{result.stats.truncationWarning}</p>
+          </div>
+        </div>
+      )}
+
       {/* KPI Summary Strip — Flat hairline-divided strip, single elevation */}
       <section
         aria-label="Redaction metrics summary"
@@ -184,7 +300,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             {result.stats.uniqueValues}
           </p>
           <p className="mt-0.5 text-xs text-slate-500">
-            Deterministic across repeats
+            Collision-free across repeats
           </p>
         </div>
 
@@ -489,101 +605,214 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         </div>
       ) : (
         /* Reversible Restore Mode */
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-stretch">
-          <div className="flex flex-col bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-900">
-                  External / AI Response with Tokens
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Paste text containing Cloakline placeholders (e.g. &lt;EMAIL_1&gt;, &lt;DB_URI_1&gt;) to re-hydrate locally.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleLoadSampleAiReply}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
-                Load Sample AI Fix
-              </button>
+        <div className="space-y-4">
+          {/* Encrypted Vault Source Selector Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 bg-white border border-slate-200 rounded-xl text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <KeyRound className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+              {importedVault ? (
+                <span className="text-slate-700">
+                  Restoring using decrypted vault{' '}
+                  <code className="font-semibold text-slate-900">{importedVaultName}</code> (
+                  <span className="font-mono tabular-nums">{importedVault.length}</span> entries)
+                </span>
+              ) : (
+                <span className="text-slate-600">
+                  Restoring using active in-memory session vault (
+                  <span className="font-mono tabular-nums font-medium text-slate-800">
+                    {result.vault.length}
+                  </span>{' '}
+                  entries). Or unlock an encrypted <code>.cloakvault</code> file from an earlier session or CLI run.
+                </span>
+              )}
             </div>
 
-            <div className="flex-1 flex flex-col">
-              <label htmlFor="restore-source-textarea" className="sr-only">
-                Tokenized response to restore
-              </label>
-              <textarea
-                id="restore-source-textarea"
-                value={restoreInput}
-                onChange={(e) => onRestoreInputChange(e.target.value)}
-                spellCheck={false}
-                placeholder="Paste a response containing tokens like <EMAIL_1> or <AWS_KEY_1>..."
-                className="w-full min-h-[340px] flex-1 p-5 text-[13px] leading-relaxed font-mono text-slate-800 bg-white resize-y focus:outline-none placeholder:text-slate-400"
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                ref={vaultImportRef}
+                type="file"
+                accept=".cloakvault,.json"
+                onChange={handleSelectVaultFile}
+                className="hidden"
               />
+              {importedVault && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportedVault(null);
+                    setImportedVaultName(null);
+                    setImportError(null);
+                  }}
+                  className="h-8 px-3 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  Use Session Vault
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => vaultImportRef.current?.click()}
+                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                Unlock .cloakvault
+              </button>
             </div>
           </div>
 
-          <div className="flex flex-col bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200">
-              <div>
-                <h2 className="text-sm font-semibold text-slate-900">Locally Restored Output</h2>
-                <p className="text-xs text-slate-500">
-                  <span className="font-mono tabular-nums font-medium text-emerald-700">
-                    {restoreResult.restoredCount}
-                  </span>{' '}
-                  tokens re-hydrated from local memory vault
-                  {restoreResult.unresolvedTokens.length > 0 && (
-                    <>
-                      {' · '}
-                      <span className="text-amber-700 font-medium">
-                        {restoreResult.unresolvedTokens.length} unknown tokens left unchanged
-                      </span>
-                    </>
-                  )}
+          {/* Inline Passphrase Prompt when decrypting an uploaded .cloakvault */}
+          {pendingVaultEnvelope && (
+            <form
+              onSubmit={handleUnlockImportedVault}
+              className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-4 bg-blue-50/60 border border-blue-200 rounded-xl text-xs"
+            >
+              <div className="min-w-0">
+                <p className="font-semibold text-slate-900">
+                  Decrypt {pendingVaultEnvelope.filename} (AES-256-GCM)
+                </p>
+                <p className="text-slate-600 mt-0.5">
+                  Enter the passphrase used when exporting this encrypted vault.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  handleCopy('restored', restoreResult.restoredText, 'Restored text copied')
-                }
-                disabled={!restoreInput.trim()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {copiedId === 'restored' ? (
-                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                )}
-                {copiedId === 'restored' ? 'Copied' : 'Copy Restored'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <label htmlFor="unlock-vault-passphrase" className="sr-only">
+                  Vault decryption passphrase
+                </label>
+                <input
+                  id="unlock-vault-passphrase"
+                  type="password"
+                  value={importPassphrase}
+                  onChange={(e) => {
+                    setImportPassphrase(e.target.value);
+                    setImportError(null);
+                  }}
+                  placeholder="Enter passphrase..."
+                  className="h-8 w-52 px-3 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                />
+                <button
+                  type="submit"
+                  disabled={importBusy || !importPassphrase}
+                  className="h-8 px-3.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                >
+                  {importBusy ? 'Decrypting...' : 'Decrypt Vault'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingVaultEnvelope(null);
+                    setImportPassphrase('');
+                    setImportError(null);
+                  }}
+                  aria-label="Cancel vault unlock"
+                  className="p-1.5 text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </form>
+          )}
+
+          {importError && (
+            <p role="alert" className="text-xs font-medium text-red-700 px-1">
+              {importError}
+            </p>
+          )}
+
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-stretch">
+            <div className="flex flex-col bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    External / AI Response with Tokens
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Paste text containing Cloakline placeholders (e.g. &lt;EMAIL_1&gt;, &lt;DB_URI_1&gt;) to re-hydrate locally.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLoadSampleAiReply}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                  Load Sample AI Fix
+                </button>
+              </div>
+
+              <div className="flex-1 flex flex-col">
+                <label htmlFor="restore-source-textarea" className="sr-only">
+                  Tokenized response to restore
+                </label>
+                <textarea
+                  id="restore-source-textarea"
+                  value={restoreInput}
+                  onChange={(e) => onRestoreInputChange(e.target.value)}
+                  spellCheck={false}
+                  placeholder="Paste a response containing tokens like <EMAIL_1> or <AWS_KEY_1>..."
+                  className="w-full min-h-[340px] flex-1 p-5 text-[13px] leading-relaxed font-mono text-slate-800 bg-white resize-y focus:outline-none placeholder:text-slate-400"
+                />
+              </div>
             </div>
 
-            <div className="flex-1 bg-slate-50/50 p-5 min-h-[340px] overflow-auto">
-              {!restoreInput.trim() ? (
-                <div className="h-full flex flex-col items-center justify-center text-center py-12 px-4">
-                  <p className="text-sm font-medium text-slate-700">Ready to re-hydrate tokens</p>
-                  <p className="mt-1 text-xs text-slate-500 max-w-sm">
-                    Paste an AI-edited patch or support draft containing tokens from your active vault, or load the sample fix to preview lossless restoration.
+            <div className="flex flex-col bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">Locally Restored Output</h2>
+                  <p className="text-xs text-slate-500">
+                    <span className="font-mono tabular-nums font-medium text-emerald-700">
+                      {restoreResult.restoredCount}
+                    </span>{' '}
+                    tokens re-hydrated from {importedVault ? 'decrypted vault' : 'local memory vault'}
+                    {restoreResult.unresolvedTokens.length > 0 && (
+                      <>
+                        {' · '}
+                        <span className="text-amber-700 font-medium">
+                          {restoreResult.unresolvedTokens.length} unknown tokens left unchanged
+                        </span>
+                      </>
+                    )}
                   </p>
-                  <button
-                    type="button"
-                    onClick={handleLoadSampleAiReply}
-                    className="mt-4 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
-                  >
-                    Load Sample AI Fix
-                  </button>
                 </div>
-              ) : (
-                <pre
-                  data-testid="restored-output-text"
-                  className="text-[13px] leading-relaxed font-mono text-slate-800 whitespace-pre-wrap break-words"
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopy('restored', restoreResult.restoredText, 'Restored text copied')
+                  }
+                  disabled={!restoreInput.trim()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {restoreResult.restoredText}
-                </pre>
-              )}
+                  {copiedId === 'restored' ? (
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  {copiedId === 'restored' ? 'Copied' : 'Copy Restored'}
+                </button>
+              </div>
+
+              <div className="flex-1 bg-slate-50/50 p-5 min-h-[340px] overflow-auto">
+                {!restoreInput.trim() ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center py-12 px-4">
+                    <p className="text-sm font-medium text-slate-700">Ready to re-hydrate tokens</p>
+                    <p className="mt-1 text-xs text-slate-500 max-w-sm">
+                      Paste an AI-edited patch or support draft containing tokens from your active vault, or load the sample fix to preview lossless restoration.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleLoadSampleAiReply}
+                      className="mt-4 px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer"
+                    >
+                      Load Sample AI Fix
+                    </button>
+                  </div>
+                ) : (
+                  <pre
+                    data-testid="restored-output-text"
+                    className="text-[13px] leading-relaxed font-mono text-slate-800 whitespace-pre-wrap break-words"
+                  >
+                    {restoreResult.restoredText}
+                  </pre>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -600,7 +829,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
               Local Session Mapping Vault
             </h2>
             <p className="text-xs text-slate-500">
-              Stored strictly in browser memory for deterministic deduplication and lossless restoration.
+              Treated as a secret store: stays in memory only, or exports encrypted at rest with AES-256-GCM (excluded from Git via <code>.gitignore</code>).
             </p>
           </div>
 
@@ -656,28 +885,102 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
             <button
               type="button"
               disabled={result.vault.length === 0}
-              onClick={() =>
-                downloadFile(
-                  'cloakline-local-vault.json',
-                  JSON.stringify(
-                    {
-                      warning: 'LOCAL SECRET MAPPING VAULT — DO NOT COMMIT OR SHARE',
-                      generatedAt: new Date().toISOString(),
-                      entries: result.vault,
-                    },
-                    null,
-                    2,
-                  ),
-                  'application/json',
-                )
-              }
+              onClick={() => {
+                setExportError(null);
+                setExportModalOpen((prev) => !prev);
+              }}
               className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Download className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
-              Export Vault
+              <Lock className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+              Export Encrypted Vault
             </button>
           </div>
         </div>
+
+        {/* Inline AES-256-GCM Vault Export Drawer */}
+        {exportModalOpen && (
+          <form
+            onSubmit={handleExportEncryptedVault}
+            data-testid="encrypted-vault-export-form"
+            className="px-5 py-4 bg-slate-50 border-b border-slate-200 space-y-3"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">
+                  Encrypt Mapping Vault at Rest (AES-256-GCM + PBKDF2-SHA256)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Plaintext vault exports are disabled by design. Set a passphrase (min. 8 characters) to download an encrypted <code>.cloakvault</code> file compatible with both Workbench and CLI <code>restore</code>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExportModalOpen(false)}
+                aria-label="Close encrypted vault export"
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+              <div className="flex-1">
+                <label
+                  htmlFor="export-vault-passphrase"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Vault Passphrase
+                </label>
+                <input
+                  id="export-vault-passphrase"
+                  type="password"
+                  value={exportPassphrase}
+                  onChange={(e) => {
+                    setExportPassphrase(e.target.value);
+                    setExportError(null);
+                  }}
+                  placeholder="Minimum 8 characters"
+                  className="w-full h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+
+              <div className="flex-1">
+                <label
+                  htmlFor="export-vault-confirm"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Confirm Passphrase
+                </label>
+                <input
+                  id="export-vault-confirm"
+                  type="password"
+                  value={exportConfirm}
+                  onChange={(e) => {
+                    setExportConfirm(e.target.value);
+                    setExportError(null);
+                  }}
+                  placeholder="Re-enter passphrase"
+                  className="w-full h-9 px-3 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={exportBusy}
+                className="inline-flex items-center justify-center gap-1.5 h-9 px-4 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+                {exportBusy ? 'Encrypting...' : 'Download .cloakvault'}
+              </button>
+            </div>
+
+            {exportError && (
+              <p role="alert" className="text-xs font-medium text-red-700">
+                {exportError}
+              </p>
+            )}
+          </form>
+        )}
 
         {filteredVault.length === 0 ? (
           <div className="px-5 py-10 text-center">

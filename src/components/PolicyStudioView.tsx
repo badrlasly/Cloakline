@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Download, Plus, RotateCcw, Search, Trash2 } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Download, Plus, RotateCcw, Search, Trash2, Upload } from 'lucide-react';
 import {
   BUILT_IN_RULES,
   CustomRuleDefinition,
@@ -7,6 +7,13 @@ import {
   Severity,
   validateCustomRegex,
 } from '../core/cloakline';
+
+export interface ImportedPolicyPayload {
+  entropyThreshold: number;
+  disabledRuleIds: string[];
+  allowlistText: string;
+  customRules: CustomRuleDefinition[];
+}
 
 interface PolicyStudioViewProps {
   disabledRuleIds: string[];
@@ -19,6 +26,7 @@ interface PolicyStudioViewProps {
   onEntropyThresholdChange: (value: number) => void;
   allowlistText: string;
   onAllowlistTextChange: (value: string) => void;
+  onImportPolicy: (policy: ImportedPolicyPayload) => void;
   onResetDefaults: () => void;
 }
 
@@ -60,10 +68,13 @@ export const PolicyStudioView: React.FC<PolicyStudioViewProps> = ({
   onEntropyThresholdChange,
   allowlistText,
   onAllowlistTextChange,
+  onImportPolicy,
   onResetDefaults,
 }) => {
   const [categoryFilter, setCategoryFilter] = useState<'all' | RuleCategory>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+  const policyImportInputRef = useRef<HTMLInputElement>(null);
 
   // Custom rule creation form state
   const [ruleName, setRuleName] = useState('');
@@ -166,6 +177,89 @@ export const PolicyStudioView: React.FC<PolicyStudioViewProps> = ({
     });
   };
 
+  const handleImportPolicyFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportError(null);
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        if (typeof reader.result !== 'string') {
+          throw new Error('Unable to read policy file.');
+        }
+        const parsed = JSON.parse(reader.result) as {
+          entropyThreshold?: unknown;
+          disabledRuleIds?: unknown;
+          allowlist?: unknown;
+          customRules?: unknown;
+        };
+        if (!parsed || typeof parsed !== 'object') {
+          throw new Error('Policy file must contain a JSON object.');
+        }
+
+        const nextEntropy =
+          typeof parsed.entropyThreshold === 'number' &&
+          parsed.entropyThreshold >= 3.0 &&
+          parsed.entropyThreshold <= 4.8
+            ? parsed.entropyThreshold
+            : 3.6;
+
+        const nextDisabled = Array.isArray(parsed.disabledRuleIds)
+          ? parsed.disabledRuleIds.filter((id): id is string => typeof id === 'string')
+          : [];
+
+        const nextAllowlistText = Array.isArray(parsed.allowlist)
+          ? parsed.allowlist
+              .filter((item): item is string => typeof item === 'string')
+              .join('\n')
+          : '';
+
+        const nextCustomRules: CustomRuleDefinition[] = [];
+        if (Array.isArray(parsed.customRules)) {
+          for (const candidate of parsed.customRules) {
+            if (
+              candidate &&
+              typeof candidate === 'object' &&
+              typeof (candidate as CustomRuleDefinition).name === 'string' &&
+              typeof (candidate as CustomRuleDefinition).tokenPrefix === 'string' &&
+              typeof (candidate as CustomRuleDefinition).patternSource === 'string' &&
+              validateCustomRegex((candidate as CustomRuleDefinition).patternSource).valid
+            ) {
+              const cr = candidate as CustomRuleDefinition;
+              const sev: Severity =
+                cr.severity === 'critical' || cr.severity === 'high' || cr.severity === 'standard'
+                  ? cr.severity
+                  : 'high';
+              nextCustomRules.push({
+                id: typeof cr.id === 'string' && cr.id ? cr.id : `custom_${Date.now()}_${nextCustomRules.length}`,
+                name: cr.name.trim(),
+                tokenPrefix: cr.tokenPrefix.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_') || 'CUSTOM',
+                severity: sev,
+                patternSource: cr.patternSource.trim(),
+                description: typeof cr.description === 'string' ? cr.description : '',
+                enabled: typeof cr.enabled === 'boolean' ? cr.enabled : true,
+              });
+            }
+          }
+        }
+
+        onImportPolicy({
+          entropyThreshold: nextEntropy,
+          disabledRuleIds: nextDisabled,
+          allowlistText: nextAllowlistText,
+          customRules: nextCustomRules,
+        });
+      } catch (err) {
+        setImportError(
+          err instanceof Error ? err.message : 'Invalid cloakline.config.json format.',
+        );
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
   const enabledCount =
     BUILT_IN_RULES.length -
     disabledRuleIds.length +
@@ -184,12 +278,27 @@ export const PolicyStudioView: React.FC<PolicyStudioViewProps> = ({
             <span className="font-mono tabular-nums font-medium text-slate-700">
               {enabledCount} / {totalRulesCount}
             </span>{' '}
-            detectors active · Changes persist locally and export directly to{' '}
-            <code className="text-slate-700">cloakline.config.json</code>.
+            detectors active · Import or export{' '}
+            <code className="text-slate-700">cloakline.config.json</code> for CLI parity.
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <input
+            ref={policyImportInputRef}
+            type="file"
+            accept=".json,application/json"
+            onChange={handleImportPolicyFile}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => policyImportInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+            Import Policy JSON
+          </button>
           <button
             type="button"
             onClick={onResetDefaults}
@@ -208,6 +317,15 @@ export const PolicyStudioView: React.FC<PolicyStudioViewProps> = ({
           </button>
         </div>
       </div>
+
+      {importError && (
+        <div
+          role="alert"
+          className="px-4 py-3 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-xl"
+        >
+          Policy import failed: {importError}
+        </div>
+      )}
 
       {/* Add Custom Rule + Threshold/Allowlist Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
@@ -356,7 +474,7 @@ export const PolicyStudioView: React.FC<PolicyStudioViewProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Controls sensitivity for generic <code>.env</code> secret assignments. Higher values reduce false positives on simple words.
+              Controls sensitivity for generic <code>.env</code> and JSON secret assignments. Higher values reduce false positives on simple words.
             </p>
             <input
               id="entropy-slider"

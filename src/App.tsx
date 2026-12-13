@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BUILT_IN_RULES,
   CustomRuleDefinition,
   RedactionMode,
   redactText,
@@ -23,7 +24,7 @@ import {
 import { SAMPLE_PRESETS, SamplePreset } from './core/samples';
 import { WorkbenchView } from './components/WorkbenchView';
 import { CsvScrubberView } from './components/CsvScrubberView';
-import { PolicyStudioView } from './components/PolicyStudioView';
+import { ImportedPolicyPayload, PolicyStudioView } from './components/PolicyStudioView';
 import { AuditReportView } from './components/AuditReportView';
 import { CodexOssKitView } from './components/CodexOssKitView';
 
@@ -114,6 +115,10 @@ export default function App() {
   const [headerCopied, setHeaderCopied] = useState(false);
 
   useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeNav]);
+
+  useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(policy));
     } catch {
@@ -129,6 +134,14 @@ export default function App() {
         .filter(Boolean),
     [policy.allowlistText],
   );
+
+  const activeRuleIds = useMemo(() => {
+    const disabledSet = new Set(policy.disabledRuleIds);
+    return [
+      ...BUILT_IN_RULES.filter((r) => r.enabled && !disabledSet.has(r.id)).map((r) => r.id),
+      ...policy.customRules.filter((r) => r.enabled).map((r) => r.id),
+    ];
+  }, [policy.disabledRuleIds, policy.customRules]);
 
   const redactionResult = useMemo(
     () =>
@@ -190,6 +203,16 @@ export default function App() {
       customRules: prev.customRules.filter((r) => r.id !== ruleId),
     }));
     triggerToast('Custom rule deleted');
+  };
+
+  const handleImportPolicy = (imported: ImportedPolicyPayload) => {
+    setPolicy({
+      disabledRuleIds: imported.disabledRuleIds,
+      customRules: imported.customRules,
+      entropyThreshold: imported.entropyThreshold,
+      allowlistText: imported.allowlistText,
+    });
+    triggerToast('Detection policy imported from cloakline.config.json');
   };
 
   const handleResetPolicy = () => {
@@ -427,6 +450,7 @@ export default function App() {
               onAllowlistTextChange={(val) =>
                 setPolicy((prev) => ({ ...prev, allowlistText: val }))
               }
+              onImportPolicy={handleImportPolicy}
               onResetDefaults={handleResetPolicy}
             />
           )}
@@ -435,6 +459,7 @@ export default function App() {
             <AuditReportView
               result={redactionResult}
               sourceLabel={activePresetMeta}
+              activeRuleIds={activeRuleIds}
               onCopySuccess={triggerToast}
             />
           )}

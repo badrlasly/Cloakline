@@ -3,6 +3,8 @@
  * MIT License — Runs 100% locally in Browser, Node.js, Deno, or Edge runtimes.
  */
 
+import { generateRandomSaltHex, sha256SaltedFingerprint } from './crypto';
+
 export type RedactionMode = 'token' | 'mask' | 'block';
 export type Severity = 'critical' | 'high' | 'standard';
 export type RuleCategory = 'secrets' | 'financial' | 'identity' | 'network' | 'custom';
@@ -76,6 +78,8 @@ export interface RedactionStats {
   byCategory: Record<RuleCategory, number>;
   byFramework: Record<ComplianceFramework, number>;
   processingMs: number;
+  truncated: boolean;
+  truncationWarning?: string;
 }
 
 export interface RedactionResult {
@@ -121,11 +125,11 @@ export const BUILT_IN_RULES: DetectorRule[] = [
     category: 'secrets',
     severity: 'critical',
     frameworks: ['SOC2', 'GDPR'],
-    description: 'Detects RSA, EC, OpenSSH, and PKCS8 private key blocks.',
+    description: 'Detects RSA (up to 8192-bit), EC, OpenSSH, and PKCS8 private key blocks.',
     enabled: true,
     builtIn: true,
     patternSource:
-      '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]{16,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----',
+      '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]{16,16384}?-----END [A-Z0-9 ]*PRIVATE KEY-----',
     flags: 'g',
   },
   {
@@ -143,6 +147,19 @@ export const BUILT_IN_RULES: DetectorRule[] = [
     flags: 'gi',
   },
   {
+    id: 'anthropic_key',
+    name: 'Anthropic API Key',
+    tokenPrefix: 'ANTHROPIC_KEY',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2'],
+    description: 'Detects Anthropic Claude API secret keys (sk-ant-...).',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\bsk-ant-(?:api\\d{2}-)?[A-Za-z0-9_-]{20,}\\b',
+    flags: 'g',
+  },
+  {
     id: 'openai_key',
     name: 'OpenAI API Key',
     tokenPrefix: 'OPENAI_KEY',
@@ -152,7 +169,7 @@ export const BUILT_IN_RULES: DetectorRule[] = [
     description: 'Detects OpenAI project, service-account, and standard API secret keys.',
     enabled: true,
     builtIn: true,
-    patternSource: '\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\\b',
+    patternSource: '\\bsk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\\b',
     flags: 'g',
   },
   {
@@ -241,11 +258,11 @@ export const BUILT_IN_RULES: DetectorRule[] = [
     severity: 'critical',
     frameworks: ['SOC2'],
     description:
-      'Detects .env or JSON secret assignments (TOKEN, SECRET, PASSWORD, API_KEY) validated with Shannon entropy.',
+      'Detects .env or JSON secret assignments (snake_case & camelCase like apiKey, clientSecret, accessToken) validated with Shannon entropy.',
     enabled: true,
     builtIn: true,
     patternSource:
-      '(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|AUTH_KEY|CLIENT_SECRET|PRIVATE_KEY|SIGNING_KEY)[A-Z0-9_]*["\']?\\s*[:=]\\s*["\']?([A-Za-z0-9_\\/+=-]{14,})["\']?',
+      '(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|AUTH_?KEY|AUTH_?TOKEN|ACCESS_?TOKEN|CLIENT_?SECRET|PRIVATE_?KEY|SIGNING_?KEY)[A-Z0-9_]*["\']?\\s*[:=]\\s*["\']?([A-Za-z0-9_\\/+=-]{14,})["\']?',
     flags: 'gi',
     captureGroup: 1,
     validationKind: 'entropy',
@@ -514,6 +531,19 @@ export function redactText(input: string, options: RedactionOptions): RedactionR
 
   const candidates: CandidateMatch[] = [];
 
+  const MAX_MATCHES_PER_RULE = 250_000;
+  let truncated = false;
+  let truncationWarning: string | undefined;
+
+  // Record any pre-existing <TOKEN_N> literals already inside the raw source text
+  // to prevent Token Collision / Substitution attacks during restoreText().
+  const existingLiterals = new Set<string>();
+  const literalScanRe = /<[A-Z0-9_]+_\d+>/g;
+  let litMatch: RegExpExecArray | null;
+  while ((litMatch = literalScanRe.exec(input)) !== null) {
+    existingLiterals.add(litMatch[0]);
+  }
+
   for (const rule of activeRules) {
     const flags = rule.flags.includes('g') ? rule.flags : `${rule.flags}g`;
     let regex: RegExp;
@@ -524,10 +554,14 @@ export function redactText(input: string, options: RedactionOptions): RedactionR
     }
 
     let match: RegExpExecArray | null;
-    let safetyCounter = 0;
+    let matchCount = 0;
     while ((match = regex.exec(input)) !== null) {
-      safetyCounter += 1;
-      if (safetyCounter > 5000) break;
+      matchCount += 1;
+      if (matchCount > MAX_MATCHES_PER_RULE) {
+        truncated = true;
+        truncationWarning = `Rule "${rule.name}" reached the safety limit of ${MAX_MATCHES_PER_RULE.toLocaleString()} matches. Split very large files into smaller chunks.`;
+        break;
+      }
       if (match[0].length === 0) {
         regex.lastIndex += 1;
         continue;
@@ -561,7 +595,6 @@ export function redactText(input: string, options: RedactionOptions): RedactionR
         if (!isValidNonLoopbackIpv4(targetText)) continue;
         validatedBy = 'Octet bounds';
       } else if (rule.validationKind === 'entropy') {
-        // Ignore already-redacted placeholder tokens like <SECRET_1>
         if (/^<[A-Z0-9_]+_\d+>$/.test(targetText)) continue;
         entropy = shannonEntropy(targetText);
         if (entropy < entropyThreshold) continue;
@@ -596,7 +629,7 @@ export function redactText(input: string, options: RedactionOptions): RedactionR
     }
   }
 
-  // Deterministic token map keyed by rule prefix + exact original value
+  // Deterministic collision-free token map keyed by rule prefix + exact original value
   const tokenByKey = new Map<string, string>();
   const prefixCounts = new Map<string, number>();
   const vaultMap = new Map<string, VaultEntry>();
@@ -609,9 +642,14 @@ export function redactText(input: string, options: RedactionOptions): RedactionR
     const dedupeKey = `${item.rule.tokenPrefix}::${item.original}`;
     let token = tokenByKey.get(dedupeKey);
     if (!token) {
-      const nextNum = (prefixCounts.get(item.rule.tokenPrefix) ?? 0) + 1;
+      let nextNum = (prefixCounts.get(item.rule.tokenPrefix) ?? 0) + 1;
+      let candidateToken = `<${item.rule.tokenPrefix}_${nextNum}>`;
+      while (existingLiterals.has(candidateToken)) {
+        nextNum += 1;
+        candidateToken = `<${item.rule.tokenPrefix}_${nextNum}>`;
+      }
       prefixCounts.set(item.rule.tokenPrefix, nextNum);
-      token = `<${item.rule.tokenPrefix}_${nextNum}>`;
+      token = candidateToken;
       tokenByKey.set(dedupeKey, token);
     }
 
@@ -698,6 +736,8 @@ export function redactText(input: string, options: RedactionOptions): RedactionR
       byCategory,
       byFramework,
       processingMs: Number(Math.max(0.1, finishedAt - startedAt).toFixed(2)),
+      truncated,
+      truncationWarning,
     },
   };
 }
@@ -783,13 +823,37 @@ export function parseCsv(csvText: string): string[][] {
 }
 
 /**
- * Serializes rows into RFC-4180 CSV format.
+ * Neutralizes spreadsheet formula injection (CWE-1236) while preserving legitimate numeric negatives.
  */
-export function serializeCsv(rows: string[][]): string {
+export function neutralizeCsvFormula(cell: string): string {
+  if (!cell) return cell;
+  // Allow plain negative numbers like -42 or -12.50
+  if (/^-\d+(?:\.\d+)?$/.test(cell.trim())) {
+    return cell;
+  }
+  const firstChar = cell[0];
+  if (
+    firstChar === '=' ||
+    firstChar === '+' ||
+    firstChar === '-' ||
+    firstChar === '@' ||
+    firstChar === '\t' ||
+    firstChar === '\r'
+  ) {
+    return `'${cell}`;
+  }
+  return cell;
+}
+
+/**
+ * Serializes rows into RFC-4180 CSV format with optional formula injection neutralization.
+ */
+export function serializeCsv(rows: string[][], neutralizeFormulas = true): string {
   return rows
     .map((row) =>
       row
-        .map((cell) => {
+        .map((rawCell) => {
+          const cell = neutralizeFormulas ? neutralizeCsvFormula(rawCell) : rawCell;
           if (/[",\n\r]/.test(cell)) {
             return `"${cell.replace(/"/g, '""')}"`;
           }
@@ -801,9 +865,12 @@ export function serializeCsv(rows: string[][]): string {
 }
 
 /**
- * Scrubs structured CSV files cell-by-cell while preserving column headers and consistent tokens across rows.
+ * Scrubs structured CSV files cell-by-cell while preserving column headers, collision-free tokens, and CSV formula safety.
  */
-export function scrubCsv(csvText: string, options: RedactionOptions): CsvScrubResult {
+export function scrubCsv(
+  csvText: string,
+  options: RedactionOptions & { neutralizeFormulas?: boolean },
+): CsvScrubResult {
   const parsed = parseCsv(csvText);
   if (parsed.length === 0) {
     return {
@@ -829,7 +896,14 @@ export function scrubCsv(csvText: string, options: RedactionOptions): CsvScrubRe
     highestSeverity: null as Severity | null,
   }));
 
-  // Use a unified token numbering map across the entire CSV table
+  // Track any pre-existing token literals across the entire CSV to guarantee collision-free numbering
+  const existingCsvLiterals = new Set<string>();
+  const literalRe = /<[A-Z0-9_]+_\d+>/g;
+  let litMatch: RegExpExecArray | null;
+  while ((litMatch = literalRe.exec(csvText)) !== null) {
+    existingCsvLiterals.add(litMatch[0]);
+  }
+
   const globalTokenByKey = new Map<string, string>();
   const globalPrefixCounts = new Map<string, number>();
   const globalVault = new Map<string, VaultEntry>();
@@ -851,7 +925,6 @@ export function scrubCsv(csvText: string, options: RedactionOptions): CsvScrubRe
 
       totalCellsScrubbed += 1;
 
-      // Re-index cell replacements onto global table token counter for cross-row consistency
       let rebuilt = '';
       let lastIdx = 0;
       for (const f of cellRes.findings) {
@@ -859,9 +932,14 @@ export function scrubCsv(csvText: string, options: RedactionOptions): CsvScrubRe
         const dedupeKey = `${prefix}::${f.original}`;
         let token = globalTokenByKey.get(dedupeKey);
         if (!token) {
-          const nextNum = (globalPrefixCounts.get(prefix) ?? 0) + 1;
+          let nextNum = (globalPrefixCounts.get(prefix) ?? 0) + 1;
+          let candidate = `<${prefix}_${nextNum}>`;
+          while (existingCsvLiterals.has(candidate)) {
+            nextNum += 1;
+            candidate = `<${prefix}_${nextNum}>`;
+          }
           globalPrefixCounts.set(prefix, nextNum);
-          token = `<${prefix}_${nextNum}>`;
+          token = candidate;
           globalTokenByKey.set(dedupeKey, token);
         }
 
@@ -926,7 +1004,7 @@ export function scrubCsv(csvText: string, options: RedactionOptions): CsvScrubRe
     headers,
     originalRows,
     scrubbedRows,
-    scrubbedCsv: serializeCsv([headers, ...scrubbedRows]),
+    scrubbedCsv: serializeCsv([headers, ...scrubbedRows], options.neutralizeFormulas !== false),
     totalCellsScrubbed,
     totalFindings: allFindings.length,
     columnSummaries,
@@ -935,57 +1013,95 @@ export function scrubCsv(csvText: string, options: RedactionOptions): CsvScrubRe
   };
 }
 
-/**
- * Generates a lightweight non-reversible FNV-1a hex fingerprint for audit logging
- * so zero raw sensitive strings ever enter compliance certificates.
- */
-export function fingerprintValue(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i += 1) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return `fnv1a_${(hash >>> 0).toString(16).padStart(8, '0')}`;
+export interface AuditEntityRecord {
+  token: string;
+  ruleId: string;
+  ruleName: string;
+  category: RuleCategory;
+  severity: Severity;
+  occurrences: number;
+  frameworks: ComplianceFramework[];
+  fingerprint: string;
 }
 
+export interface BuiltAuditReport {
+  schema: 'cloakline.audit.v2';
+  generatedAt: string;
+  sourceLabel: string;
+  mode: RedactionMode;
+  fingerprintAlgorithm: 'SHA-256 (per-report 256-bit random salt, discarded after generation)';
+  scopeDisclaimer: string;
+  rulesApplied: string[];
+  summary: RedactionStats;
+  entities: AuditEntityRecord[];
+  markdown: string;
+  json: string;
+}
+
+const AUDIT_SCOPE_DISCLAIMER =
+  'This scrubbing record documents detection rules applied and non-reversible sanitization evidence for handling data. It does not constitute formal regulatory certification or prove that sharing the original input was authorized.';
+
 /**
- * Builds a zero-leak Markdown Compliance Audit Certificate from a redaction run.
+ * Generates a zero-leak Audit Report with per-report randomly salted SHA-256 fingerprints.
+ * The random 256-bit salt is discarded immediately so fingerprints cannot be brute-forced or correlated across runs.
  */
-export function generateAuditMarkdown(
+export async function buildSaltedAuditReport(
   result: RedactionResult,
-  meta: { sourceLabel: string; timestampIso: string },
-): string {
+  meta: { sourceLabel: string; timestampIso: string; activeRuleIds?: string[] },
+): Promise<BuiltAuditReport> {
+  const ephemeralSalt = generateRandomSaltHex(32);
+
+  const entities: AuditEntityRecord[] = await Promise.all(
+    result.vault.map(async (entry) => ({
+      token: entry.token,
+      ruleId: entry.ruleId,
+      ruleName: entry.ruleName,
+      category: entry.category,
+      severity: entry.severity,
+      occurrences: entry.count,
+      frameworks: entry.frameworks,
+      fingerprint: await sha256SaltedFingerprint(entry.original, ephemeralSalt),
+    })),
+  );
+
+  const rulesApplied =
+    meta.activeRuleIds ??
+    Array.from(new Set(result.findings.map((f) => f.ruleId)));
+
   const lines: string[] = [
-    '# Cloakline Redaction Audit Certificate',
+    '# Cloakline Sanitization Evidence Record',
     '',
     `- **Generated (UTC):** ${meta.timestampIso}`,
     `- **Source Context:** ${meta.sourceLabel}`,
     `- **Redaction Mode:** ${result.mode}`,
     `- **Total Sensitive Matches Scrubbed:** ${result.stats.totalFindings}`,
     `- **Unique Protected Entities:** ${result.stats.uniqueValues}`,
-    `- **Raw Secrets Included in Certificate:** None (fingerprints only)`,
+    `- **Fingerprint Algorithm:** SHA-256 with ephemeral 256-bit random salt (salt discarded)`,
+    `- **Raw Secrets Included:** None`,
     '',
-    '## Compliance Control Mapping',
+    `> **Scope Notice:** ${AUDIT_SCOPE_DISCLAIMER}`,
     '',
-    '| Framework | Controls Protected | Matches Scrubbed |',
+    '## Compliance Control Mapping (Reference Only)',
+    '',
+    '| Framework | Reference Control | Matches Scrubbed |',
     '| :--- | :--- | ---: |',
     `| GDPR | Art. 32 Pseudonymization & Data Minimization | ${result.stats.byFramework.GDPR} |`,
     `| SOC 2 | CC6.1 Logical Access & Credential Hygiene | ${result.stats.byFramework.SOC2} |`,
     `| PCI-DSS | Req. 3.4 Render PAN / Financial Data Unreadable | ${result.stats.byFramework['PCI-DSS']} |`,
     `| HIPAA | 45 CFR 164.514(b) Safe Harbor De-Identification | ${result.stats.byFramework.HIPAA} |`,
     '',
-    '## Protected Entity Ledger (Zero-Leak Fingerprints)',
+    '## Rules Applied & Entity Evidence (Salted SHA-256 Fingerprints)',
     '',
-    '| Token | Detector Rule | Severity | Occurrences | Non-Reversible Fingerprint |',
+    '| Token | Detector Rule | Severity | Occurrences | Ephemeral Salted SHA-256 |',
     '| :--- | :--- | :--- | ---: | :--- |',
   ];
 
-  if (result.vault.length === 0) {
+  if (entities.length === 0) {
     lines.push('| None | No sensitive entities detected | Clean | 0 | n/a |');
   } else {
-    for (const entry of result.vault) {
+    for (const entity of entities) {
       lines.push(
-        `| \`${entry.token}\` | ${entry.ruleName} | ${entry.severity} | ${entry.count} | \`${fingerprintValue(entry.original)}\` |`,
+        `| \`${entity.token}\` | ${entity.ruleName} | ${entity.severity} | ${entity.occurrences} | \`${entity.fingerprint}\` |`,
       );
     }
   }
@@ -993,37 +1109,24 @@ export function generateAuditMarkdown(
   lines.push(
     '',
     '---',
-    'Generated locally by Cloakline (MIT Open Source). No data was transmitted over a network.',
+    'Generated locally by Cloakline (MIT Open Source). Mapping vaults are excluded from this record.',
   );
-  return lines.join('\n');
-}
 
-/**
- * Builds a structured JSON audit certificate with zero raw secret leakage.
- */
-export function generateAuditJson(
-  result: RedactionResult,
-  meta: { sourceLabel: string; timestampIso: string },
-): string {
-  return JSON.stringify(
-    {
-      schema: 'cloakline.audit.v1',
-      generatedAt: meta.timestampIso,
-      sourceLabel: meta.sourceLabel,
-      mode: result.mode,
-      summary: result.stats,
-      entities: result.vault.map((entry) => ({
-        token: entry.token,
-        ruleId: entry.ruleId,
-        ruleName: entry.ruleName,
-        category: entry.category,
-        severity: entry.severity,
-        occurrences: entry.count,
-        frameworks: entry.frameworks,
-        fingerprint: fingerprintValue(entry.original),
-      })),
-    },
-    null,
-    2,
-  );
+  const payload = {
+    schema: 'cloakline.audit.v2' as const,
+    generatedAt: meta.timestampIso,
+    sourceLabel: meta.sourceLabel,
+    mode: result.mode,
+    fingerprintAlgorithm: 'SHA-256 (per-report 256-bit random salt, discarded after generation)' as const,
+    scopeDisclaimer: AUDIT_SCOPE_DISCLAIMER,
+    rulesApplied,
+    summary: result.stats,
+    entities,
+  };
+
+  return {
+    ...payload,
+    markdown: lines.join('\n'),
+    json: JSON.stringify(payload, null, 2),
+  };
 }

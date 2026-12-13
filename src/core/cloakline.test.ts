@@ -9,10 +9,11 @@ import {
   redactText,
   restoreText,
   parseCsv,
+  neutralizeCsvFormula,
   scrubCsv,
-  generateAuditMarkdown,
-  generateAuditJson,
+  buildSaltedAuditReport,
 } from './cloakline';
+import { decryptVault, encryptVault } from './crypto';
 
 test('luhnCheck accepts valid cards and rejects random 16-digit IDs', () => {
   assert.equal(luhnCheck('4532 0151 1283 0366'), true);
@@ -53,6 +54,7 @@ test('redactText + restoreText round-trips deterministically with shared tokens'
 
   assert.equal(result.stats.totalFindings, 4);
   assert.equal(result.stats.uniqueValues, 3);
+  assert.equal(result.stats.truncated, false);
   assert.ok(result.redactedText.includes('<EMAIL_1>'));
   assert.ok(!result.redactedText.includes('alice@example.com'));
   assert.ok(!result.redactedText.includes(syntheticKey));
@@ -67,6 +69,63 @@ test('redactText + restoreText round-trips deterministically with shared tokens'
   assert.equal(restored.restoredText, input);
   assert.equal(restored.restoredCount, 4);
   assert.deepEqual(restored.unresolvedTokens, []);
+});
+
+test('token collision / substitution attack is blocked when input contains literal tokens', () => {
+  const realKey = ['sk', 'proj', '9aK2mPx7QrT4vW8yB1nC5dF3gH6jL0zX4qR8tV2wN9'].join('-');
+  const hostileInput = `Untrusted comment mentions <OPENAI_KEY_1> while real secret is ${realKey}`;
+
+  const result = redactText(hostileInput, { mode: 'token' });
+
+  // Engine must skip <OPENAI_KEY_1> and assign <OPENAI_KEY_2> to the real key
+  assert.ok(result.redactedText.includes('<OPENAI_KEY_2>'));
+  assert.equal(result.vault[0].token, '<OPENAI_KEY_2>');
+
+  // Restoring must NOT inject the real secret into the untrusted <OPENAI_KEY_1> literal
+  const restored = restoreText(result.redactedText, result.vault);
+  assert.equal(restored.restoredText, hostileInput);
+  assert.equal(restored.restoredCount, 1);
+  assert.deepEqual(restored.unresolvedTokens, ['<OPENAI_KEY_1>']);
+});
+
+test('large input with > 5,000 sensitive matches is scrubbed completely without silent truncation', () => {
+  const lines: string[] = [];
+  for (let i = 0; i < 5010; i += 1) {
+    lines.push(`user${i}@example.org`);
+  }
+  const bigInput = lines.join('\n');
+  const result = redactText(bigInput, { mode: 'token' });
+
+  assert.equal(result.stats.totalFindings, 5010);
+  assert.equal(result.stats.uniqueValues, 5010);
+  assert.equal(result.stats.truncated, false);
+  assert.ok(!result.redactedText.includes('user5009@example.org'));
+  assert.ok(result.redactedText.includes('<EMAIL_5010>'));
+});
+
+test('detects Anthropic API keys distinctly from OpenAI keys and catches camelCase JSON secrets', () => {
+  const anthropicKey = ['sk', 'ant', 'api03', '9xK2mPq7VrT4wZ8yB1nC5dF3gH6jL0'].join('-');
+  const openaiKey = ['sk', 'proj', '4zR8tV2wN9qM3kP7yB1nC5dF3gH6jL0'].join('-');
+  const payload = JSON.stringify({
+    anthropic: anthropicKey,
+    openai: openaiKey,
+    apiKey: 'v9K2mPx7QrT4vW8yB1nC5dF3gH6jL0',
+    clientSecret: 'cS8mN4pQ6rS1tU3vW5xY7zB9aF7kL2',
+    accessToken: 'aT3vW5xY7zB9aF7kL2mN4pQ6rS1tU8',
+  });
+
+  const result = redactText(payload, { mode: 'token' });
+
+  assert.ok(result.redactedText.includes('<ANTHROPIC_KEY_1>'));
+  assert.ok(result.redactedText.includes('<OPENAI_KEY_1>'));
+  assert.ok(!result.redactedText.includes(anthropicKey));
+  assert.ok(!result.redactedText.includes(openaiKey));
+  assert.ok(!result.redactedText.includes('v9K2mPx7QrT4vW8yB1nC5dF3gH6jL0'));
+  assert.ok(!result.redactedText.includes('cS8mN4pQ6rS1tU3vW5xY7zB9aF7kL2'));
+  assert.ok(!result.redactedText.includes('aT3vW5xY7zB9aF7kL2mN4pQ6rS1tU8'));
+
+  const anthropicVault = result.vault.find((v) => v.token === '<ANTHROPIC_KEY_1>');
+  assert.equal(anthropicVault?.ruleId, 'anthropic_key');
 });
 
 test('redactText supports custom rules and mask/block modes', () => {
@@ -102,42 +161,87 @@ test('validateCustomRegex catches empty or malformed patterns', () => {
   assert.equal(validateCustomRegex('INV-[0-9]{6}').valid, true);
 });
 
-test('scrubCsv parses quoted CSV cells and maintains cross-row token consistency', () => {
+test('scrubCsv parses quoted CSV cells, maintains cross-row tokens, and neutralizes CWE-1236 formulas', () => {
+  assert.equal(neutralizeCsvFormula('=HYPERLINK("https://evil.test","click")'), `'=HYPERLINK("https://evil.test","click")`);
+  assert.equal(neutralizeCsvFormula('-42.50'), '-42.50');
+  assert.equal(neutralizeCsvFormula('+cmd|/C calc'), `'+cmd|/C calc`);
+
   const csv = [
-    'id,email,notes',
-    '1,alice@acme.io,"Primary contact, alice@acme.io"',
-    '2,bob@acme.io,"Escalated to alice@acme.io"',
+    'id,email,balance,notes',
+    '1,alice@acme.io,-42.50,"Primary contact, alice@acme.io"',
+    '2,bob@acme.io,100.00,"=HYPERLINK(""https://evil.test"",""alice@acme.io"")"',
   ].join('\n');
 
   const rows = parseCsv(csv);
   assert.equal(rows.length, 3);
-  assert.equal(rows[1][2], 'Primary contact, alice@acme.io');
+  assert.equal(rows[1][3], 'Primary contact, alice@acme.io');
 
   const scrubbed = scrubCsv(csv, { mode: 'token' });
   assert.equal(scrubbed.totalFindings, 4);
   assert.equal(scrubbed.vault.length, 2);
   assert.equal(scrubbed.scrubbedRows[0][1], '<EMAIL_1>');
-  assert.equal(scrubbed.scrubbedRows[1][2], 'Escalated to <EMAIL_1>');
   assert.equal(scrubbed.columnSummaries[1].findingsCount, 2);
+  // Formula cell must be prefixed with leading apostrophe in serialized CSV output while -42.50 stays untouched
+  assert.ok(scrubbed.scrubbedCsv.includes("'=HYPERLINK("));
+  assert.ok(scrubbed.scrubbedCsv.includes(',-42.50,'));
 });
 
-test('audit certificates never leak raw secrets in Markdown or JSON outputs', () => {
+test('AES-256-GCM encrypted vault round-trips cleanly and rejects weak/wrong passphrases or tampering', async () => {
+  const secret = ['sk', 'proj', '9aK2mPx7QrT4vW8yB1nC5dF3gH6jL0zX4qR8tV2wN9'].join('-');
+  const result = redactText(`api=${secret} user=ops@northwind.eu`, { mode: 'token' });
+
+  await assert.rejects(() => encryptVault(result.vault, 'short'), /at least 8 characters/i);
+
+  const encrypted = await encryptVault(result.vault, 'correct-horse-battery-staple');
+  assert.equal(encrypted.schema, 'cloakline.vault.enc.v1');
+  assert.equal(encrypted.cipher.algorithm, 'AES-GCM');
+  assert.equal(encrypted.cipher.keyLength, 256);
+  assert.ok(!JSON.stringify(encrypted).includes(secret));
+  assert.ok(!JSON.stringify(encrypted).includes('ops@northwind.eu'));
+
+  const decrypted = await decryptVault(encrypted, 'correct-horse-battery-staple');
+  assert.deepEqual(decrypted, result.vault);
+
+  await assert.rejects(
+    () => decryptVault(encrypted, 'wrong-passphrase-value'),
+    /Decryption failed/i,
+  );
+
+  const tampered = {
+    ...encrypted,
+    ciphertext: `A${encrypted.ciphertext.slice(1)}`,
+  };
+  await assert.rejects(
+    () => decryptVault(tampered, 'correct-horse-battery-staple'),
+    /Decryption failed/i,
+  );
+});
+
+test('salted SHA-256 audit reports never leak raw secrets, differ across runs, and include scope notice', async () => {
   const secret = ['sk', 'proj', '9aK2mPx7QrT4vW8yB1nC5dF3gH6jL0zX4qR8tV2wN9'].join('-');
   const email = 'founder@secretstartup.io';
   const result = redactText(`Key=${secret} Contact=${email}`, { mode: 'token' });
 
-  const md = generateAuditMarkdown(result, {
-    sourceLabel: 'Unit Test Run',
+  const reportA = await buildSaltedAuditReport(result, {
+    sourceLabel: 'Unit Test Run A',
     timestampIso: '2026-12-13T18:00:00Z',
+    activeRuleIds: ['openai_key', 'email_address'],
   });
-  const json = generateAuditJson(result, {
-    sourceLabel: 'Unit Test Run',
-    timestampIso: '2026-12-13T18:00:00Z',
+  const reportB = await buildSaltedAuditReport(result, {
+    sourceLabel: 'Unit Test Run B',
+    timestampIso: '2026-12-13T18:01:00Z',
+    activeRuleIds: ['openai_key', 'email_address'],
   });
 
-  assert.ok(!md.includes(secret), 'Markdown audit report must never contain raw secret');
-  assert.ok(!md.includes(email), 'Markdown audit report must never contain raw email');
-  assert.ok(md.includes('<OPENAI_KEY_1>'));
-  assert.ok(!json.includes(secret), 'JSON audit report must never contain raw secret');
-  assert.ok(json.includes('"schema": "cloakline.audit.v1"'));
+  assert.equal(reportA.schema, 'cloakline.audit.v2');
+  assert.ok(!reportA.markdown.includes(secret), 'Markdown audit report must never contain raw secret');
+  assert.ok(!reportA.markdown.includes(email), 'Markdown audit report must never contain raw email');
+  assert.ok(!reportA.json.includes(secret), 'JSON audit report must never contain raw secret');
+  assert.ok(reportA.markdown.includes('<OPENAI_KEY_1>'));
+  assert.ok(reportA.scopeDisclaimer.toLowerCase().includes('authorized'));
+  assert.deepEqual(reportA.rulesApplied, ['openai_key', 'email_address']);
+
+  // Ephemeral random salt ensures identical secrets produce different SHA-256 fingerprints across reports
+  assert.ok(reportA.entities[0].fingerprint.startsWith('sha256_'));
+  assert.notEqual(reportA.entities[0].fingerprint, reportB.entities[0].fingerprint);
 });

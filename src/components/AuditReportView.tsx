@@ -1,16 +1,16 @@
-import React, { useMemo, useState } from 'react';
-import { Check, Copy, Download } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, Copy, Download, Info } from 'lucide-react';
 import {
+  BuiltAuditReport,
   ComplianceFramework,
   RedactionResult,
-  fingerprintValue,
-  generateAuditJson,
-  generateAuditMarkdown,
+  buildSaltedAuditReport,
 } from '../core/cloakline';
 
 interface AuditReportViewProps {
   result: RedactionResult;
   sourceLabel: string;
+  activeRuleIds: string[];
   onCopySuccess: (label: string) => void;
 }
 
@@ -60,28 +60,45 @@ function downloadReport(filename: string, content: string, mimeType: string) {
 export const AuditReportView: React.FC<AuditReportViewProps> = ({
   result,
   sourceLabel,
+  activeRuleIds,
   onCopySuccess,
 }) => {
   const [format, setFormat] = useState<'markdown' | 'json'>('markdown');
   const [copied, setCopied] = useState(false);
+  const [report, setReport] = useState<BuiltAuditReport | null>(null);
 
   const timestampIso = useMemo(() => new Date().toISOString(), [result.redactedText]);
 
+  useEffect(() => {
+    let cancelled = false;
+    buildSaltedAuditReport(result, {
+      sourceLabel,
+      timestampIso,
+      activeRuleIds,
+    }).then((built) => {
+      if (!cancelled) {
+        setReport(built);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [result, sourceLabel, timestampIso, activeRuleIds]);
+
   const certificateText = useMemo(() => {
-    const meta = { sourceLabel, timestampIso };
-    return format === 'markdown'
-      ? generateAuditMarkdown(result, meta)
-      : generateAuditJson(result, meta);
-  }, [result, sourceLabel, timestampIso, format]);
+    if (!report) return 'Generating per-report salted SHA-256 evidence record...';
+    return format === 'markdown' ? report.markdown : report.json;
+  }, [report, format]);
 
   const handleCopy = async () => {
+    if (!report) return;
     try {
       await navigator.clipboard.writeText(certificateText);
     } catch {
       // Ignore fallback
     }
     setCopied(true);
-    onCopySuccess(`Audit certificate (${format.toUpperCase()}) copied`);
+    onCopySuccess(`Sanitization record (${format.toUpperCase()}) copied`);
     window.setTimeout(() => setCopied(false), 1800);
   };
 
@@ -90,10 +107,10 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div className="min-w-0">
           <h2 className="text-base font-semibold text-slate-900">
-            Compliance Evidence & Zero-Leak Audit Certificate
+            Sanitization Evidence & Zero-Leak Audit Record
           </h2>
           <p className="text-xs text-slate-500">
-            Attach this certificate to SOC 2, GDPR, or security review tickets. Contains non-reversible fingerprints only—never raw secrets.
+            Records detection rules applied (<span className="font-mono tabular-nums font-medium text-slate-700">{activeRuleIds.length}</span> active) and ephemeral salted SHA-256 fingerprints—never raw secrets or vault mappings.
           </p>
         </div>
 
@@ -125,29 +142,31 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
 
           <button
             type="button"
+            disabled={!report}
             onClick={handleCopy}
-            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {copied ? (
               <Check className="w-3.5 h-3.5" aria-hidden="true" />
             ) : (
               <Copy className="w-3.5 h-3.5" aria-hidden="true" />
             )}
-            {copied ? 'Copied' : 'Copy Certificate'}
+            {copied ? 'Copied' : 'Copy Record'}
           </button>
 
           <button
             type="button"
+            disabled={!report}
             onClick={() =>
               downloadReport(
                 format === 'markdown'
-                  ? 'cloakline-audit-certificate.md'
-                  : 'cloakline-audit-certificate.json',
+                  ? 'cloakline-sanitization-record.md'
+                  : 'cloakline-sanitization-record.json',
                 certificateText,
                 format === 'markdown' ? 'text/markdown' : 'application/json',
               )
             }
-            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
             Download
@@ -155,12 +174,26 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
         </div>
       </div>
 
+      {/* Scope & Evidence Handling Notice */}
+      <div
+        data-testid="audit-scope-notice"
+        className="flex items-start gap-3 px-4 py-3 bg-slate-100/90 border border-slate-200 rounded-xl text-xs text-slate-700"
+      >
+        <Info className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" aria-hidden="true" />
+        <p className="leading-relaxed">
+          <span className="font-semibold text-slate-900">Evidence Scope Notice:</span>{' '}
+          This scrubbing record documents detection rules applied and non-reversible sanitization evidence for data handling. It does not constitute formal regulatory certification or prove that sharing the original input was authorized.
+        </p>
+      </div>
+
       {/* Compliance Framework Mapping Table */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200">
-          <h3 className="text-sm font-semibold text-slate-900">Framework Control Coverage</h3>
+          <h3 className="text-sm font-semibold text-slate-900">
+            Compliance Control Mapping (Reference Only)
+          </h3>
           <p className="text-xs text-slate-500">
-            Live mapping of active Workbench detections against small-business compliance requirements.
+            Live mapping of active Workbench detections against common privacy & security framework controls.
           </p>
         </div>
 
@@ -207,14 +240,16 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
         </div>
       </section>
 
-      {/* Two-Column Certificate Preview & Zero-Leak Fingerprints */}
+      {/* Two-Column Record Preview & Salted SHA-256 Fingerprints */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
         <section className="xl:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
-          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">
-              Exportable Certificate Preview ({format === 'markdown' ? 'Markdown' : 'JSON'})
+              Exportable Record Preview ({format === 'markdown' ? 'Markdown' : 'JSON'})
             </h3>
-            <span className="text-xs text-emerald-700 font-medium">Zero raw secrets included</span>
+            <span className="text-xs text-emerald-700 font-medium whitespace-nowrap">
+              Zero raw secrets · Ephemeral salt
+            </span>
           </div>
           <pre
             data-testid="audit-certificate-preview"
@@ -226,14 +261,18 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
 
         <section className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
           <div className="px-5 py-3.5 border-b border-slate-200">
-            <h3 className="text-sm font-semibold text-slate-900">Non-Reversible Entity Fingerprints</h3>
+            <h3 className="text-sm font-semibold text-slate-900">
+              Ephemeral Salted SHA-256 Fingerprints
+            </h3>
             <p className="text-xs text-slate-500">
-              Auditors can prove an entity was scrubbed without ever seeing its plaintext value.
+              Computed with a 256-bit random salt discarded immediately after generation to prevent brute-force reversal or cross-report correlation.
             </p>
           </div>
-          {result.vault.length === 0 ? (
+          {!report || report.entities.length === 0 ? (
             <div className="flex-1 flex items-center justify-center p-8 text-center text-xs text-slate-500">
-              No sensitive entities found in current Workbench input.
+              {result.vault.length === 0
+                ? 'No sensitive entities found in current Workbench input.'
+                : 'Computing cryptographic fingerprints...'}
             </div>
           ) : (
             <div className="overflow-auto max-h-[420px]">
@@ -244,7 +283,7 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
                       Token
                     </th>
                     <th scope="col" className="py-2 px-4 whitespace-nowrap">
-                      Fingerprint
+                      Salted SHA-256
                     </th>
                     <th scope="col" className="py-2 px-4 text-right whitespace-nowrap">
                       Hits
@@ -252,16 +291,20 @@ export const AuditReportView: React.FC<AuditReportViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 text-xs">
-                  {result.vault.map((entry) => (
-                    <tr key={entry.token}>
+                  {report.entities.map((entity) => (
+                    <tr key={entity.token}>
                       <td className="py-2 px-4 font-mono font-medium text-slate-900 whitespace-nowrap">
-                        {entry.token}
+                        {entity.token}
                       </td>
-                      <td className="py-2 px-4 font-mono text-slate-500 whitespace-nowrap">
-                        {fingerprintValue(entry.original)}
+                      <td
+                        data-testid="audit-fingerprint-cell"
+                        className="py-2 px-4 font-mono text-slate-500 whitespace-nowrap"
+                        title={entity.fingerprint}
+                      >
+                        {entity.fingerprint.slice(0, 22)}…
                       </td>
                       <td className="py-2 px-4 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                        {entry.count}
+                        {entity.occurrences}
                       </td>
                     </tr>
                   ))}
