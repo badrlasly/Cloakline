@@ -1,0 +1,34 @@
+# Copy this file to .github/workflows/ci.yml directly on GitHub (or via local git push)
+# to enable automated CI testing and build checks on pull requests.
+name: Cloakline CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Cloakline core unit tests
+        run: npm test
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Build web workbench
+        run: npm run build

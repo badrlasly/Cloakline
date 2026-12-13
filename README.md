@@ -1,11 +1,202 @@
-<div align="center">
+# Cloakline
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+**Scrub secrets & PII locally before pasting logs, `.env` files, JSON payloads, or CSVs into AI tools—and deterministically restore real values when the reply comes back.**
 
-  <h1>Built with AI Studio</h2>
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Zero Core Dependencies](https://img.shields.io/badge/Core%20Dependencies-0-16a34a.svg)](./src/core/cloakline.ts)
+[![100% Local](https://img.shields.io/badge/Execution-100%25%20Local-0f172a.svg)](./SECURITY.md)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Strict-3178c6.svg)](./tsconfig.json)
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+![Cloakline Redaction Workbench](./docs/screenshots/workbench.png)
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+---
 
-</div>
+## The Problem Cloakline Solves
+
+Every day, developers, support teams, and small businesses paste stack traces, `.env` configs, customer CSV exports, or billing JSON payloads into AI assistants, bug trackers, and Slack—accidentally leaking API keys, database credentials, credit cards, IBANs, and customer PII.
+
+Standard redaction (`[REDACTED]`) destroys context so you can't tell if two emails or keys are the same, while enterprise PII engines require heavy Python/Docker servers.
+
+**Cloakline fixes both in one zero-dependency TypeScript core (`src/core/cloakline.ts`):**
+
+```text
+1. RAW INPUT (Never leaves your machine)
+   dsn="postgresql://admin:demo-pass-only@db.internal:5432/ledger"
+   customer="elena@northwind.eu"  cc="elena@northwind.eu"
+   OPENAI_API_KEY=sk-proj-YOUR_KEY_HERE_EXAMPLE_DEMO
+
+2. SCRUBBED OUTPUT (Safe to paste into any AI tool or support ticket)
+   dsn="<DB_URI_1>"
+   customer="<EMAIL_1>"  cc="<EMAIL_1>"
+   OPENAI_API_KEY=<OPENAI_KEY_1>
+
+3. LOCAL RESTORE (Paste the AI's fix back into Cloakline -> real values restored locally)
+   Append ?pool_timeout=15 to postgresql://admin:demo-pass-only@db.internal:5432/ledger
+   and notify elena@northwind.eu.
+```
+
+---
+
+## Why Cloakline?
+
+| Capability | Cloakline | Microsoft Presidio | Gitleaks / TruffleHog |
+| :--- | :--- | :--- | :--- |
+| **Runtime Footprint** | Zero-dependency TypeScript (Browser / Node / Edge) | Python + spaCy NLP models + Docker | Go binary focused on Git history |
+| **Reversible Round-Trip Restore** | Yes — deterministic `<TOKEN_N>` local vault | Irreversible by default | Detection only |
+| **Live Logs, AI Prompts & CSVs** | Yes — Workbench, CLI pipe, and CSV column scrubber | Requires custom API wrapper | Primarily Git commits & repos |
+| **Math Checksums (Low False Positives)** | Luhn Cards + ISO 13616 Mod-97 IBAN + Shannon Entropy | Regex + NER models | Entropy + provider regex |
+| **Compliance Audit Proof** | Zero-leak Markdown & JSON certificates (GDPR/SOC2/PCI/HIPAA) | No | SARIF / JSON findings |
+
+---
+
+## Feature Tour
+
+### 1. Reversible Redaction & Local Restore Workbench
+Paste any raw stack trace, `.env`, JSON, or support ticket—or import a local file. Switch seamlessly between **Reversible Tokens** (`<EMAIL_1>`), **Partial Mask** (`e***a@northwind.eu`), and **Full Block** (`[REDACTED_EMAIL]`). When you get a response back from an LLM or external vendor, open **2. Restore Output** to re-hydrate your original values locally from memory.
+
+### 2. Structured CSV File Scrubber
+Upload any customer, CRM, or billing CSV export. Cloakline profiles every column for risk, scrubs sensitive cells while preserving cross-row token consistency (so analytics joins keep working), and exports a clean `.scrubbed.csv`.
+
+![Cloakline CSV File Scrubber](./docs/screenshots/csv-scrubber.png)
+
+### 3. Custom Rules & Detection Policy Studio
+Toggle built-in detectors, calibrate the **Shannon entropy threshold** for generic `.env` secrets, configure exact-match allowlists, and create organization-specific regex rules (e.g., `INV-[0-9]{6}`) with live ReDoS/empty-match validation. Export your configuration directly to `cloakline.config.json`.
+
+![Cloakline Rules & Policy Studio](./docs/screenshots/policy-studio.png)
+
+### 4. Zero-Leak Compliance Audit Certificates
+Generate audit-ready **Markdown** or **JSON** certificates mapped to **GDPR Art. 32**, **SOC 2 CC6.1**, **PCI-DSS Req. 3.4**, and **HIPAA Safe Harbor**. Certificates store only non-reversible FNV-1a fingerprints and rule counts—guaranteed to contain zero raw secrets.
+
+![Cloakline Compliance Audit Certificate](./docs/screenshots/compliance-audit.png)
+
+---
+
+## Three Ways to Use Cloakline
+
+### Option A — Local Web Workbench
+Run the interactive privacy workbench locally in under 10 seconds:
+
+```bash
+git clone https://github.com/<your-username>/cloakline.git
+cd cloakline
+npm install
+npm run dev
+```
+Open `http://localhost:3000`. All processing stays strictly in browser memory with zero network calls.
+
+### Option B — Local CLI (Stdin / Stdout Pipe)
+Pipe logs, `.env` files, or CSV spreadsheets directly through the CLI:
+
+```bash
+# Reversible token redaction (default)
+cat .env.production | npm run cli -- scrub
+
+# Partial masking mode
+cat server.log | npm run cli -- scrub --mode=mask
+
+# Scrub a CSV spreadsheet while keeping column headers & cross-row tokens intact
+cat customers.csv | npm run cli -- scrub-csv > customers.scrubbed.csv
+```
+
+### Option C — Zero-Dependency TypeScript / JavaScript SDK
+Import the pure TypeScript engine (`src/core/cloakline.ts` or `src/index.ts`) directly into any Node.js, Browser, Deno, or Edge app:
+
+```ts
+import { redactText, restoreText, scrubCsv } from './src/index';
+
+// 1. Scrub sensitive text locally before sending to an external API or LLM
+const scrubbed = redactText(rawStackTrace, {
+  mode: 'token', // 'token' | 'mask' | 'block'
+  entropyThreshold: 3.6,
+});
+
+// Send scrubbed.redactedText safely outside your perimeter...
+// 2. Deterministically restore original values locally from the response
+const restored = restoreText(externalReplyWithTokens, scrubbed.vault);
+console.log(restored.restoredText);
+
+// 3. Scrub CSV data preserving cross-row token consistency
+const cleanTable = scrubCsv(rawCsvString, { mode: 'token' });
+console.log(cleanTable.scrubbedCsv);
+```
+
+---
+
+## Built-In Detectors (16 High-Signal Rules)
+
+| Category | Detector | Token | Verification / Guard | Frameworks |
+| :--- | :--- | :--- | :--- | :--- |
+| **Secrets** | PEM Private Key Block | `<PRIVATE_KEY_N>` | RSA / EC / OpenSSH / PKCS8 headers | SOC 2, GDPR |
+| **Secrets** | Database Connection URI | `<DB_URI_N>` | Postgres, MongoDB, MySQL, Redis, AMQP | SOC 2, PCI-DSS |
+| **Secrets** | OpenAI API Key | `<OPENAI_KEY_N>` | `sk-proj-`, `sk-svcacct-`, `sk-` | SOC 2 |
+| **Secrets** | AWS Access Key ID | `<AWS_KEY_N>` | `AKIA`, `ASIA`, `ABIA`, `ACCA` | SOC 2, PCI-DSS |
+| **Secrets** | GitHub Access Token | `<GITHUB_TOKEN_N>` | `ghp_`, `gho_`, `ghs_`, `github_pat_` | SOC 2 |
+| **Secrets** | Stripe API Key | `<STRIPE_KEY_N>` | `sk_live_`, `rk_live_`, `sk_test_` | SOC 2, PCI-DSS |
+| **Secrets** | Slack Bot / User Token | `<SLACK_TOKEN_N>` | `xoxb-`, `xoxp-`, `xoxa-` | SOC 2 |
+| **Secrets** | Google Cloud API Key | `<GCP_KEY_N>` | `AIza...` | SOC 2 |
+| **Secrets** | JSON Web Token (JWT) | `<JWT_N>` | Signed 3-segment `eyJ...` structure | SOC 2, GDPR |
+| **Secrets** | Generic `.env` Secret Assignment | `<SECRET_N>` | **Shannon Entropy** (`>= 3.6 bits/char`) | SOC 2 |
+| **Financial** | Payment Card Number | `<CARD_N>` | **Luhn Checksum** (rejects random IDs) | PCI-DSS, GDPR |
+| **Financial** | IBAN Bank Account | `<IBAN_N>` | **ISO 13616 Mod-97 Checksum** | PCI-DSS, GDPR |
+| **Identity** | US Social Security Number | `<SSN_N>` | Area/group/serial validity guards | HIPAA, GDPR, SOC 2 |
+| **Identity** | Email Address | `<EMAIL_N>` | RFC-aligned email matcher | GDPR, HIPAA |
+| **Identity** | Phone Number | `<PHONE_N>` | International `+E.164` & NA formats | GDPR, HIPAA |
+| **Network** | IPv4 Address | `<IP_N>` | Valid 0–255 octets (ignores loopback) | GDPR, SOC 2 |
+
+---
+
+## Project Structure
+
+```text
+.
+├── src/
+│   ├── core/
+│   │   ├── cloakline.ts         # Zero-dependency redaction, restore, CSV & audit engine
+│   │   ├── cloakline.test.ts    # Automated node:test unit test suite
+│   │   └── samples.ts           # Deterministic demo payloads & CSV dataset
+│   ├── components/
+│   │   ├── WorkbenchView.tsx    # Live Scrub & Reversible Restore UI
+│   │   ├── CsvScrubberView.tsx  # Column exposure profiler & CSV sanitizer
+│   │   ├── PolicyStudioView.tsx # Built-in toggles, entropy slider & custom regex builder
+│   │   ├── AuditReportView.tsx  # GDPR/SOC2/PCI/HIPAA zero-leak certificate generator
+│   │   └── CodexOssKitView.tsx  # Open-source launch checklist & maintainer kit
+│   ├── cli.ts                   # Stdin/stdout CLI (`scrub` & `scrub-csv`)
+│   ├── index.ts                 # Library barrel export
+│   └── App.tsx                  # Main workspace shell
+├── docs/
+│   ├── screenshots/             # Real product screenshots rendered in README
+│   └── ci-workflow.yml          # Ready-to-enable GitHub Actions CI workflow
+├── .github/
+│   ├── ISSUE_TEMPLATE/          # Bug report & new detector rule templates
+│   └── pull_request_template.md # Security & test verification PR checklist
+├── SECURITY.md                  # Zero-network guarantee & vulnerability disclosure
+├── CONTRIBUTING.md              # Guide for adding new detector rules safely
+└── LICENSE                      # MIT License
+```
+
+---
+
+## Testing & Verification
+
+```bash
+# Run core engine unit tests (Luhn, Mod-97 IBAN, Shannon entropy, round-trip, CSV, zero-leak audit)
+npm test
+
+# TypeScript strict type-check
+npm run lint
+
+# Production build
+npm run build
+```
+
+## Security & Privacy Guarantee
+
+Cloakline's core engine (`src/core/cloakline.ts`) has **zero runtime dependencies** and makes **zero network calls**. See [SECURITY.md](./SECURITY.md) for responsible disclosure guidelines.
+
+## Contributing
+
+Contributions for regional PII detectors (EU VAT, UK NINO, National IDs), ReDoS fuzz tests, and framework adapters are welcome! Read [CONTRIBUTING.md](./CONTRIBUTING.md) to get started.
+
+## License
+
+MIT — Copyright (c) 2026 Cloakline Contributors. See [LICENSE](./LICENSE).

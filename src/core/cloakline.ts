@@ -1,0 +1,1029 @@
+/**
+ * Cloakline Core Engine — Zero-Dependency Reversible PII & Secret Redaction
+ * MIT License — Runs 100% locally in Browser, Node.js, Deno, or Edge runtimes.
+ */
+
+export type RedactionMode = 'token' | 'mask' | 'block';
+export type Severity = 'critical' | 'high' | 'standard';
+export type RuleCategory = 'secrets' | 'financial' | 'identity' | 'network' | 'custom';
+export type ComplianceFramework = 'GDPR' | 'SOC2' | 'PCI-DSS' | 'HIPAA';
+
+export interface DetectorRule {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  category: RuleCategory;
+  severity: Severity;
+  frameworks: ComplianceFramework[];
+  description: string;
+  enabled: boolean;
+  builtIn: boolean;
+  patternSource: string;
+  flags: string;
+  captureGroup?: number;
+  validationKind?: 'luhn' | 'iban' | 'entropy' | 'ipv4';
+}
+
+export interface CustomRuleDefinition {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  severity: Severity;
+  patternSource: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface RedactionOptions {
+  mode: RedactionMode;
+  disabledRuleIds?: string[];
+  customRules?: CustomRuleDefinition[];
+  entropyThreshold?: number;
+  allowlist?: string[];
+}
+
+export interface Finding {
+  id: string;
+  ruleId: string;
+  ruleName: string;
+  category: RuleCategory;
+  severity: Severity;
+  frameworks: ComplianceFramework[];
+  start: number;
+  end: number;
+  original: string;
+  replacement: string;
+  tokenKey: string;
+  entropy?: number;
+  validatedBy?: string;
+}
+
+export interface VaultEntry {
+  token: string;
+  original: string;
+  ruleId: string;
+  ruleName: string;
+  category: RuleCategory;
+  severity: Severity;
+  count: number;
+  frameworks: ComplianceFramework[];
+}
+
+export interface RedactionStats {
+  totalFindings: number;
+  uniqueValues: number;
+  bySeverity: Record<Severity, number>;
+  byCategory: Record<RuleCategory, number>;
+  byFramework: Record<ComplianceFramework, number>;
+  processingMs: number;
+}
+
+export interface RedactionResult {
+  originalText: string;
+  redactedText: string;
+  mode: RedactionMode;
+  findings: Finding[];
+  vault: VaultEntry[];
+  stats: RedactionStats;
+}
+
+export interface RestoreResult {
+  restoredText: string;
+  restoredCount: number;
+  unresolvedTokens: string[];
+}
+
+export interface CsvColumnSummary {
+  index: number;
+  header: string;
+  findingsCount: number;
+  detectedRules: string[];
+  highestSeverity: Severity | null;
+}
+
+export interface CsvScrubResult {
+  headers: string[];
+  originalRows: string[][];
+  scrubbedRows: string[][];
+  scrubbedCsv: string;
+  totalCellsScrubbed: number;
+  totalFindings: number;
+  columnSummaries: CsvColumnSummary[];
+  vault: VaultEntry[];
+  findings: Finding[];
+}
+
+export const BUILT_IN_RULES: DetectorRule[] = [
+  {
+    id: 'pem_private_key',
+    name: 'PEM Private Key Block',
+    tokenPrefix: 'PRIVATE_KEY',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2', 'GDPR'],
+    description: 'Detects RSA, EC, OpenSSH, and PKCS8 private key blocks.',
+    enabled: true,
+    builtIn: true,
+    patternSource:
+      '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]{16,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----',
+    flags: 'g',
+  },
+  {
+    id: 'db_connection_uri',
+    name: 'Database Connection URI',
+    tokenPrefix: 'DB_URI',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2', 'PCI-DSS'],
+    description: 'Detects Postgres, MongoDB, MySQL, Redis, and AMQP URIs with embedded credentials.',
+    enabled: true,
+    builtIn: true,
+    patternSource:
+      '(?:postgres(?:ql)?|mongodb(?:\\+srv)?|mysql|redis|rediss|amqp):\\/\\/[^:\\s"\'<>]+:[^@\\s"\'<>]+@[^\\s"\',;)<>]+',
+    flags: 'gi',
+  },
+  {
+    id: 'openai_key',
+    name: 'OpenAI API Key',
+    tokenPrefix: 'OPENAI_KEY',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2'],
+    description: 'Detects OpenAI project, service-account, and standard API secret keys.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'aws_access_key',
+    name: 'AWS Access Key ID',
+    tokenPrefix: 'AWS_KEY',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2', 'PCI-DSS'],
+    description: 'Detects IAM access key identifiers (AKIA, ASIA, ABIA, ACCA).',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'github_token',
+    name: 'GitHub Access Token',
+    tokenPrefix: 'GITHUB_TOKEN',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2'],
+    description: 'Detects classic and fine-grained GitHub personal and OAuth tokens.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{22,})\\b',
+    flags: 'g',
+  },
+  {
+    id: 'stripe_key',
+    name: 'Stripe API Key',
+    tokenPrefix: 'STRIPE_KEY',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2', 'PCI-DSS'],
+    description: 'Detects Stripe live and restricted secret keys.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{16,}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'slack_token',
+    name: 'Slack Bot / User Token',
+    tokenPrefix: 'SLACK_TOKEN',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2'],
+    description: 'Detects Slack bot, app, and user OAuth tokens.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\bxox[baprs]-[0-9]{8,13}-[0-9]{8,13}-[A-Za-z0-9]{16,}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'google_api_key',
+    name: 'Google Cloud API Key',
+    tokenPrefix: 'GCP_KEY',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2'],
+    description: 'Detects Google Cloud and Firebase API keys (AIza...).',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\bAIza[0-9A-Za-z_-]{35}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'jwt_token',
+    name: 'JSON Web Token (JWT)',
+    tokenPrefix: 'JWT',
+    category: 'secrets',
+    severity: 'high',
+    frameworks: ['SOC2', 'GDPR'],
+    description: 'Detects signed three-segment Bearer or session JWT payloads.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\beyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'env_high_entropy_secret',
+    name: 'High-Entropy Secret Assignment',
+    tokenPrefix: 'SECRET',
+    category: 'secrets',
+    severity: 'critical',
+    frameworks: ['SOC2'],
+    description:
+      'Detects .env or JSON secret assignments (TOKEN, SECRET, PASSWORD, API_KEY) validated with Shannon entropy.',
+    enabled: true,
+    builtIn: true,
+    patternSource:
+      '(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|AUTH_KEY|CLIENT_SECRET|PRIVATE_KEY|SIGNING_KEY)[A-Z0-9_]*["\']?\\s*[:=]\\s*["\']?([A-Za-z0-9_\\/+=-]{14,})["\']?',
+    flags: 'gi',
+    captureGroup: 1,
+    validationKind: 'entropy',
+  },
+  {
+    id: 'credit_card',
+    name: 'Payment Card (Luhn Verified)',
+    tokenPrefix: 'CARD',
+    category: 'financial',
+    severity: 'high',
+    frameworks: ['PCI-DSS', 'GDPR'],
+    description: 'Detects 13 to 19 digit payment cards verified using the Luhn checksum algorithm.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\b(?:\\d[ -]*?){13,19}\\b',
+    flags: 'g',
+    validationKind: 'luhn',
+  },
+  {
+    id: 'iban',
+    name: 'IBAN Bank Account (Mod-97)',
+    tokenPrefix: 'IBAN',
+    category: 'financial',
+    severity: 'high',
+    frameworks: ['PCI-DSS', 'GDPR'],
+    description: 'Detects international bank account numbers validated with ISO 13616 Mod-97 checksum.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\b[A-Z]{2}\\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\\b',
+    flags: 'g',
+    validationKind: 'iban',
+  },
+  {
+    id: 'us_ssn',
+    name: 'US Social Security Number',
+    tokenPrefix: 'SSN',
+    category: 'identity',
+    severity: 'high',
+    frameworks: ['HIPAA', 'GDPR', 'SOC2'],
+    description: 'Detects formatted 9-digit US Social Security Numbers excluding invalid area codes.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\b(?!000|666|9\\d\\d)\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'email_address',
+    name: 'Email Address',
+    tokenPrefix: 'EMAIL',
+    category: 'identity',
+    severity: 'standard',
+    frameworks: ['GDPR', 'HIPAA'],
+    description: 'Detects personal and corporate email addresses.',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'phone_number',
+    name: 'Phone Number',
+    tokenPrefix: 'PHONE',
+    category: 'identity',
+    severity: 'standard',
+    frameworks: ['GDPR', 'HIPAA'],
+    description: 'Detects international (+E.164) and North American formatted telephone numbers.',
+    enabled: true,
+    builtIn: true,
+    patternSource:
+      '(?:\\+\\d{1,3}[\\s.-]?)?(?:\\(\\d{3}\\)|\\b\\d{3})[\\s.-]\\d{3}[\\s.-]\\d{4}\\b',
+    flags: 'g',
+  },
+  {
+    id: 'ipv4_address',
+    name: 'IPv4 Address',
+    tokenPrefix: 'IP',
+    category: 'network',
+    severity: 'standard',
+    frameworks: ['GDPR', 'SOC2'],
+    description: 'Detects routable and internal IPv4 host addresses (excludes 0.0.0.0 and 127.0.0.1).',
+    enabled: true,
+    builtIn: true,
+    patternSource: '\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b',
+    flags: 'g',
+    validationKind: 'ipv4',
+  },
+];
+
+const SEVERITY_WEIGHT: Record<Severity, number> = {
+  critical: 3,
+  high: 2,
+  standard: 1,
+};
+
+/**
+ * Luhn checksum validation for payment card numbers.
+ */
+export function luhnCheck(raw: string): boolean {
+  const digits = raw.replace(/[^0-9]/g, '');
+  if (digits.length < 13 || digits.length > 19) return false;
+  // Reject strings made entirely of repeated single digits like 0000000000000000
+  if (/^(\d)\1+$/.test(digits)) return false;
+
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    let digit = digits.charCodeAt(i) - 48;
+    if (shouldDouble) {
+      digit *= 2;
+      if (digit > 9) digit -= 9;
+    }
+    sum += digit;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
+/**
+ * ISO 13616 Mod-97 checksum validation for IBANs.
+ */
+export function ibanCheck(raw: string): boolean {
+  const cleaned = raw.replace(/\s+/g, '').toUpperCase();
+  if (cleaned.length < 15 || cleaned.length > 34) return false;
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(cleaned)) return false;
+
+  const rearranged = cleaned.slice(4) + cleaned.slice(0, 4);
+  let remainder = 0;
+  for (let i = 0; i < rearranged.length; i += 1) {
+    const code = rearranged.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      remainder = (remainder * 10 + (code - 48)) % 97;
+    } else if (code >= 65 && code <= 90) {
+      const val = code - 55; // A=10 ... Z=35
+      remainder = (remainder * 100 + val) % 97;
+    } else {
+      return false;
+    }
+  }
+  return remainder === 1;
+}
+
+/**
+ * Valid IPv4 check excluding 0.0.0.0 and 127.0.0.1 loopback placeholders.
+ */
+export function isValidNonLoopbackIpv4(raw: string): boolean {
+  const parts = raw.split('.');
+  if (parts.length !== 4) return false;
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (p.length > 1 && p.startsWith('0')) return false;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return false;
+    nums.push(n);
+  }
+  if (raw === '0.0.0.0' || raw === '127.0.0.1') return false;
+  return true;
+}
+
+/**
+ * Computes Shannon entropy in bits per character.
+ */
+export function shannonEntropy(input: string): number {
+  if (!input || input.length === 0) return 0;
+  const freq = new Map<string, number>();
+  for (const ch of input) {
+    freq.set(ch, (freq.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  const len = input.length;
+  for (const count of freq.values()) {
+    const p = count / len;
+    entropy -= p * Math.log2(p);
+  }
+  return Number(entropy.toFixed(2));
+}
+
+/**
+ * Validates a user-authored regex string safely.
+ */
+export function validateCustomRegex(patternSource: string): { valid: boolean; error?: string } {
+  const trimmed = patternSource.trim();
+  if (!trimmed) {
+    return { valid: false, error: 'Pattern cannot be empty.' };
+  }
+  try {
+    const re = new RegExp(trimmed, 'g');
+    // Guard against patterns matching empty strings everywhere
+    if (re.test('')) {
+      return { valid: false, error: 'Pattern must not match empty strings.' };
+    }
+    return { valid: true };
+  } catch (err) {
+    return {
+      valid: false,
+      error: err instanceof Error ? err.message : 'Invalid regular expression.',
+    };
+  }
+}
+
+/**
+ * Formats a partial mask while preserving recognizable edge characters.
+ */
+export function formatPartialMask(original: string, category: RuleCategory, ruleId: string): string {
+  if (ruleId === 'email_address' && original.includes('@')) {
+    const [local, domain] = original.split('@');
+    const maskedLocal = local.length <= 2 ? `${local[0] ?? '*'}***` : `${local[0]}***${local[local.length - 1]}`;
+    return `${maskedLocal}@${domain}`;
+  }
+  if (ruleId === 'credit_card') {
+    const digits = original.replace(/[^0-9]/g, '');
+    return `•••• •••• •••• ${digits.slice(-4)}`;
+  }
+  if (ruleId === 'us_ssn') {
+    return `•••-••-${original.slice(-4)}`;
+  }
+  if (ruleId === 'pem_private_key') {
+    return '-----BEGIN PRIVATE KEY----- [MASKED] -----END PRIVATE KEY-----';
+  }
+  if (original.length <= 8) {
+    return '•'.repeat(Math.max(4, original.length));
+  }
+  const head = category === 'secrets' ? 4 : 2;
+  const tail = 3;
+  return `${original.slice(0, head)}••••••${original.slice(-tail)}`;
+}
+
+interface CandidateMatch {
+  rule: DetectorRule;
+  start: number;
+  end: number;
+  original: string;
+  entropy?: number;
+  validatedBy?: string;
+}
+
+/**
+ * Deterministic reversible & irreversible text redaction engine.
+ */
+export function redactText(input: string, options: RedactionOptions): RedactionResult {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const mode = options.mode;
+  const disabledSet = new Set(options.disabledRuleIds ?? []);
+  const entropyThreshold = options.entropyThreshold ?? 3.6;
+  const allowSet = new Set((options.allowlist ?? []).map((item) => item.trim()).filter(Boolean));
+
+  const activeRules: DetectorRule[] = [
+    ...BUILT_IN_RULES.filter((r) => r.enabled && !disabledSet.has(r.id)),
+    ...(options.customRules ?? [])
+      .filter((cr) => cr.enabled && validateCustomRegex(cr.patternSource).valid)
+      .map(
+        (cr): DetectorRule => ({
+          id: cr.id,
+          name: cr.name,
+          tokenPrefix: cr.tokenPrefix.toUpperCase().replace(/[^A-Z0-9_]/g, '_') || 'CUSTOM',
+          category: 'custom',
+          severity: cr.severity,
+          frameworks: ['SOC2', 'GDPR'],
+          description: cr.description || 'User-defined custom redaction rule.',
+          enabled: true,
+          builtIn: false,
+          patternSource: cr.patternSource,
+          flags: 'g',
+        }),
+      ),
+  ];
+
+  const candidates: CandidateMatch[] = [];
+
+  for (const rule of activeRules) {
+    const flags = rule.flags.includes('g') ? rule.flags : `${rule.flags}g`;
+    let regex: RegExp;
+    try {
+      regex = new RegExp(rule.patternSource, flags);
+    } catch {
+      continue;
+    }
+
+    let match: RegExpExecArray | null;
+    let safetyCounter = 0;
+    while ((match = regex.exec(input)) !== null) {
+      safetyCounter += 1;
+      if (safetyCounter > 5000) break;
+      if (match[0].length === 0) {
+        regex.lastIndex += 1;
+        continue;
+      }
+
+      let targetText = match[0];
+      let start = match.index;
+      if (rule.captureGroup && match[rule.captureGroup]) {
+        targetText = match[rule.captureGroup];
+        const innerOffset = match[0].indexOf(targetText);
+        if (innerOffset >= 0) {
+          start = match.index + innerOffset;
+        }
+      }
+      const end = start + targetText.length;
+
+      if (allowSet.has(targetText)) {
+        continue;
+      }
+
+      let entropy: number | undefined;
+      let validatedBy: string | undefined;
+
+      if (rule.validationKind === 'luhn') {
+        if (!luhnCheck(targetText)) continue;
+        validatedBy = 'Luhn checksum';
+      } else if (rule.validationKind === 'iban') {
+        if (!ibanCheck(targetText)) continue;
+        validatedBy = 'ISO 13616 Mod-97';
+      } else if (rule.validationKind === 'ipv4') {
+        if (!isValidNonLoopbackIpv4(targetText)) continue;
+        validatedBy = 'Octet bounds';
+      } else if (rule.validationKind === 'entropy') {
+        // Ignore already-redacted placeholder tokens like <SECRET_1>
+        if (/^<[A-Z0-9_]+_\d+>$/.test(targetText)) continue;
+        entropy = shannonEntropy(targetText);
+        if (entropy < entropyThreshold) continue;
+        validatedBy = `Shannon ${entropy.toFixed(2)} bits`;
+      }
+
+      candidates.push({
+        rule,
+        start,
+        end,
+        original: targetText,
+        entropy,
+        validatedBy,
+      });
+    }
+  }
+
+  // Resolve overlapping spans: earlier start first, then higher severity, then longer span
+  candidates.sort((a, b) => {
+    if (a.start !== b.start) return a.start - b.start;
+    const sevDiff = SEVERITY_WEIGHT[b.rule.severity] - SEVERITY_WEIGHT[a.rule.severity];
+    if (sevDiff !== 0) return sevDiff;
+    return b.end - b.start - (a.end - a.start);
+  });
+
+  const resolved: CandidateMatch[] = [];
+  let cursorEnd = -1;
+  for (const item of candidates) {
+    if (item.start >= cursorEnd) {
+      resolved.push(item);
+      cursorEnd = item.end;
+    }
+  }
+
+  // Deterministic token map keyed by rule prefix + exact original value
+  const tokenByKey = new Map<string, string>();
+  const prefixCounts = new Map<string, number>();
+  const vaultMap = new Map<string, VaultEntry>();
+
+  const findings: Finding[] = [];
+  let output = '';
+  let lastIndex = 0;
+
+  resolved.forEach((item, idx) => {
+    const dedupeKey = `${item.rule.tokenPrefix}::${item.original}`;
+    let token = tokenByKey.get(dedupeKey);
+    if (!token) {
+      const nextNum = (prefixCounts.get(item.rule.tokenPrefix) ?? 0) + 1;
+      prefixCounts.set(item.rule.tokenPrefix, nextNum);
+      token = `<${item.rule.tokenPrefix}_${nextNum}>`;
+      tokenByKey.set(dedupeKey, token);
+    }
+
+    let replacement = token;
+    if (mode === 'mask') {
+      replacement = formatPartialMask(item.original, item.rule.category, item.rule.id);
+    } else if (mode === 'block') {
+      replacement = `[REDACTED_${item.rule.tokenPrefix}]`;
+    }
+
+    output += input.slice(lastIndex, item.start) + replacement;
+    lastIndex = item.end;
+
+    findings.push({
+      id: `f_${idx + 1}`,
+      ruleId: item.rule.id,
+      ruleName: item.rule.name,
+      category: item.rule.category,
+      severity: item.rule.severity,
+      frameworks: item.rule.frameworks,
+      start: item.start,
+      end: item.end,
+      original: item.original,
+      replacement,
+      tokenKey: token,
+      entropy: item.entropy,
+      validatedBy: item.validatedBy,
+    });
+
+    const existingVault = vaultMap.get(token);
+    if (existingVault) {
+      existingVault.count += 1;
+    } else {
+      vaultMap.set(token, {
+        token,
+        original: item.original,
+        ruleId: item.rule.id,
+        ruleName: item.rule.name,
+        category: item.rule.category,
+        severity: item.rule.severity,
+        count: 1,
+        frameworks: item.rule.frameworks,
+      });
+    }
+  });
+
+  output += input.slice(lastIndex);
+
+  const bySeverity: Record<Severity, number> = { critical: 0, high: 0, standard: 0 };
+  const byCategory: Record<RuleCategory, number> = {
+    secrets: 0,
+    financial: 0,
+    identity: 0,
+    network: 0,
+    custom: 0,
+  };
+  const byFramework: Record<ComplianceFramework, number> = {
+    GDPR: 0,
+    SOC2: 0,
+    'PCI-DSS': 0,
+    HIPAA: 0,
+  };
+
+  for (const f of findings) {
+    bySeverity[f.severity] += 1;
+    byCategory[f.category] += 1;
+    for (const fw of f.frameworks) {
+      byFramework[fw] += 1;
+    }
+  }
+
+  const finishedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  return {
+    originalText: input,
+    redactedText: output,
+    mode,
+    findings,
+    vault: Array.from(vaultMap.values()),
+    stats: {
+      totalFindings: findings.length,
+      uniqueValues: vaultMap.size,
+      bySeverity,
+      byCategory,
+      byFramework,
+      processingMs: Number(Math.max(0.1, finishedAt - startedAt).toFixed(2)),
+    },
+  };
+}
+
+/**
+ * Deterministically re-hydrates (restores) tokens inside external/AI output using the local Vault.
+ */
+export function restoreText(redactedInput: string, vault: VaultEntry[]): RestoreResult {
+  const tokenMap = new Map<string, string>();
+  for (const entry of vault) {
+    tokenMap.set(entry.token, entry.original);
+  }
+
+  let restoredCount = 0;
+  const unresolvedSet = new Set<string>();
+
+  const restoredText = redactedInput.replace(/<([A-Z0-9_]+_\d+)>/g, (fullMatch) => {
+    const realValue = tokenMap.get(fullMatch);
+    if (realValue !== undefined) {
+      restoredCount += 1;
+      return realValue;
+    }
+    unresolvedSet.add(fullMatch);
+    return fullMatch;
+  });
+
+  return {
+    restoredText,
+    restoredCount,
+    unresolvedTokens: Array.from(unresolvedSet),
+  };
+}
+
+/**
+ * RFC-4180 compliant CSV parser.
+ */
+export function parseCsv(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentField = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < csvText.length; i += 1) {
+    const ch = csvText[i];
+    const next = csvText[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        currentField += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        currentField += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      currentRow.push(currentField);
+      currentField = '';
+    } else if (ch === '\r' && next === '\n') {
+      currentRow.push(currentField);
+      rows.push(currentRow);
+      currentRow = [];
+      currentField = '';
+      i += 1;
+    } else if (ch === '\n' || ch === '\r') {
+      currentRow.push(currentField);
+      rows.push(currentRow);
+      currentRow = [];
+      currentField = '';
+    } else {
+      currentField += ch;
+    }
+  }
+
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField);
+    rows.push(currentRow);
+  }
+
+  return rows.filter((row) => !(row.length === 1 && row[0].trim() === ''));
+}
+
+/**
+ * Serializes rows into RFC-4180 CSV format.
+ */
+export function serializeCsv(rows: string[][]): string {
+  return rows
+    .map((row) =>
+      row
+        .map((cell) => {
+          if (/[",\n\r]/.test(cell)) {
+            return `"${cell.replace(/"/g, '""')}"`;
+          }
+          return cell;
+        })
+        .join(','),
+    )
+    .join('\n');
+}
+
+/**
+ * Scrubs structured CSV files cell-by-cell while preserving column headers and consistent tokens across rows.
+ */
+export function scrubCsv(csvText: string, options: RedactionOptions): CsvScrubResult {
+  const parsed = parseCsv(csvText);
+  if (parsed.length === 0) {
+    return {
+      headers: [],
+      originalRows: [],
+      scrubbedRows: [],
+      scrubbedCsv: '',
+      totalCellsScrubbed: 0,
+      totalFindings: 0,
+      columnSummaries: [],
+      vault: [],
+      findings: [],
+    };
+  }
+
+  const headers = parsed[0];
+  const originalRows = parsed.slice(1);
+  const scrubbedRows: string[][] = [];
+
+  const columnFindings = headers.map(() => ({
+    count: 0,
+    rules: new Set<string>(),
+    highestSeverity: null as Severity | null,
+  }));
+
+  // Use a unified token numbering map across the entire CSV table
+  const globalTokenByKey = new Map<string, string>();
+  const globalPrefixCounts = new Map<string, number>();
+  const globalVault = new Map<string, VaultEntry>();
+  const allFindings: Finding[] = [];
+  let totalCellsScrubbed = 0;
+
+  for (let r = 0; r < originalRows.length; r += 1) {
+    const row = originalRows[r];
+    const nextRow: string[] = [];
+
+    for (let c = 0; c < headers.length; c += 1) {
+      const cell = row[c] ?? '';
+      const cellRes = redactText(cell, options);
+
+      if (cellRes.findings.length === 0) {
+        nextRow.push(cell);
+        continue;
+      }
+
+      totalCellsScrubbed += 1;
+
+      // Re-index cell replacements onto global table token counter for cross-row consistency
+      let rebuilt = '';
+      let lastIdx = 0;
+      for (const f of cellRes.findings) {
+        const prefix = f.tokenKey.replace(/^<|_\d+>$/g, '');
+        const dedupeKey = `${prefix}::${f.original}`;
+        let token = globalTokenByKey.get(dedupeKey);
+        if (!token) {
+          const nextNum = (globalPrefixCounts.get(prefix) ?? 0) + 1;
+          globalPrefixCounts.set(prefix, nextNum);
+          token = `<${prefix}_${nextNum}>`;
+          globalTokenByKey.set(dedupeKey, token);
+        }
+
+        const replacement =
+          options.mode === 'token'
+            ? token
+            : options.mode === 'mask'
+              ? formatPartialMask(f.original, f.category, f.ruleId)
+              : `[REDACTED_${prefix}]`;
+
+        rebuilt += cell.slice(lastIdx, f.start) + replacement;
+        lastIdx = f.end;
+
+        allFindings.push({
+          ...f,
+          id: `csv_r${r + 1}_c${c + 1}_${allFindings.length + 1}`,
+          tokenKey: token,
+          replacement,
+        });
+
+        const existingVault = globalVault.get(token);
+        if (existingVault) {
+          existingVault.count += 1;
+        } else {
+          globalVault.set(token, {
+            token,
+            original: f.original,
+            ruleId: f.ruleId,
+            ruleName: f.ruleName,
+            category: f.category,
+            severity: f.severity,
+            count: 1,
+            frameworks: f.frameworks,
+          });
+        }
+
+        const colInfo = columnFindings[c];
+        colInfo.count += 1;
+        colInfo.rules.add(f.ruleName);
+        if (
+          !colInfo.highestSeverity ||
+          SEVERITY_WEIGHT[f.severity] > SEVERITY_WEIGHT[colInfo.highestSeverity]
+        ) {
+          colInfo.highestSeverity = f.severity;
+        }
+      }
+      rebuilt += cell.slice(lastIdx);
+      nextRow.push(rebuilt);
+    }
+    scrubbedRows.push(nextRow);
+  }
+
+  const columnSummaries: CsvColumnSummary[] = headers.map((header, index) => ({
+    index,
+    header,
+    findingsCount: columnFindings[index].count,
+    detectedRules: Array.from(columnFindings[index].rules),
+    highestSeverity: columnFindings[index].highestSeverity,
+  }));
+
+  return {
+    headers,
+    originalRows,
+    scrubbedRows,
+    scrubbedCsv: serializeCsv([headers, ...scrubbedRows]),
+    totalCellsScrubbed,
+    totalFindings: allFindings.length,
+    columnSummaries,
+    vault: Array.from(globalVault.values()),
+    findings: allFindings,
+  };
+}
+
+/**
+ * Generates a lightweight non-reversible FNV-1a hex fingerprint for audit logging
+ * so zero raw sensitive strings ever enter compliance certificates.
+ */
+export function fingerprintValue(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `fnv1a_${(hash >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+/**
+ * Builds a zero-leak Markdown Compliance Audit Certificate from a redaction run.
+ */
+export function generateAuditMarkdown(
+  result: RedactionResult,
+  meta: { sourceLabel: string; timestampIso: string },
+): string {
+  const lines: string[] = [
+    '# Cloakline Redaction Audit Certificate',
+    '',
+    `- **Generated (UTC):** ${meta.timestampIso}`,
+    `- **Source Context:** ${meta.sourceLabel}`,
+    `- **Redaction Mode:** ${result.mode}`,
+    `- **Total Sensitive Matches Scrubbed:** ${result.stats.totalFindings}`,
+    `- **Unique Protected Entities:** ${result.stats.uniqueValues}`,
+    `- **Raw Secrets Included in Certificate:** None (fingerprints only)`,
+    '',
+    '## Compliance Control Mapping',
+    '',
+    '| Framework | Controls Protected | Matches Scrubbed |',
+    '| :--- | :--- | ---: |',
+    `| GDPR | Art. 32 Pseudonymization & Data Minimization | ${result.stats.byFramework.GDPR} |`,
+    `| SOC 2 | CC6.1 Logical Access & Credential Hygiene | ${result.stats.byFramework.SOC2} |`,
+    `| PCI-DSS | Req. 3.4 Render PAN / Financial Data Unreadable | ${result.stats.byFramework['PCI-DSS']} |`,
+    `| HIPAA | 45 CFR 164.514(b) Safe Harbor De-Identification | ${result.stats.byFramework.HIPAA} |`,
+    '',
+    '## Protected Entity Ledger (Zero-Leak Fingerprints)',
+    '',
+    '| Token | Detector Rule | Severity | Occurrences | Non-Reversible Fingerprint |',
+    '| :--- | :--- | :--- | ---: | :--- |',
+  ];
+
+  if (result.vault.length === 0) {
+    lines.push('| None | No sensitive entities detected | Clean | 0 | n/a |');
+  } else {
+    for (const entry of result.vault) {
+      lines.push(
+        `| \`${entry.token}\` | ${entry.ruleName} | ${entry.severity} | ${entry.count} | \`${fingerprintValue(entry.original)}\` |`,
+      );
+    }
+  }
+
+  lines.push(
+    '',
+    '---',
+    'Generated locally by Cloakline (MIT Open Source). No data was transmitted over a network.',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Builds a structured JSON audit certificate with zero raw secret leakage.
+ */
+export function generateAuditJson(
+  result: RedactionResult,
+  meta: { sourceLabel: string; timestampIso: string },
+): string {
+  return JSON.stringify(
+    {
+      schema: 'cloakline.audit.v1',
+      generatedAt: meta.timestampIso,
+      sourceLabel: meta.sourceLabel,
+      mode: result.mode,
+      summary: result.stats,
+      entities: result.vault.map((entry) => ({
+        token: entry.token,
+        ruleId: entry.ruleId,
+        ruleName: entry.ruleName,
+        category: entry.category,
+        severity: entry.severity,
+        occurrences: entry.count,
+        frameworks: entry.frameworks,
+        fingerprint: fingerprintValue(entry.original),
+      })),
+    },
+    null,
+    2,
+  );
+}
